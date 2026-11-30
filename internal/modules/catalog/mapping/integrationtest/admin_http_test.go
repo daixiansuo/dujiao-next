@@ -246,7 +246,7 @@ func TestBatchImportUpstreamProductsAutoCreatesCategory(t *testing.T) {
 	})
 	defer cleanup()
 
-	body := fmt.Sprintf(`{"connection_id":%d,"upstream_product_ids":[101],"auto_create_category":true}`, connID)
+	body := fmt.Sprintf(`{"import_batch_id":"c2e5a5b5-baf2-4003-bb7d-160a16b82ec2","connection_id":%d,"upstream_product_ids":[101],"auto_create_category":true}`, connID)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/product-mappings/batch-import", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -283,6 +283,9 @@ func TestBatchImportUpstreamProductsAutoCreatesCategory(t *testing.T) {
 	}
 
 	// 导入的对接商品默认不参与返利，不能悄悄跟随全站比例。
+	if imported.ImportBatchID == nil || *imported.ImportBatchID != "c2e5a5b5-baf2-4003-bb7d-160a16b82ec2" {
+		t.Fatalf("import batch missing: %v", imported.ImportBatchID)
+	}
 	if imported.AffiliateRatePercent == nil || !imported.AffiliateRatePercent.IsZero() {
 		t.Fatalf("expected imported product affiliate rate 0, got %+v", imported.AffiliateRatePercent)
 	}
@@ -517,6 +520,24 @@ func TestBatchImportByCategoryUncategorizedGroup(t *testing.T) {
 		if p.CategoryID != local.ID {
 			t.Fatalf("expected category %d, got %d", local.ID, p.CategoryID)
 		}
+		if p.ImportBatchID == nil {
+			t.Fatal("legacy import did not generate a batch")
+		}
+		repeated := call(h, fmt.Sprintf(`{"connection_id":%d,"upstream_category_id":0,"local_category_id":%d}`, connID, local.ID))
+		var retry struct {
+			Data struct {
+				Created  int    `json:"created_count"`
+				Existing int    `json:"existing_count"`
+				ID       string `json:"import_batch_id"`
+			}
+		}
+		if err := json.Unmarshal(repeated.Body.Bytes(), &retry); err != nil {
+			t.Fatal(err)
+		}
+		if retry.Data.Created != 0 || retry.Data.Existing != 1 || retry.Data.ID == *p.ImportBatchID {
+			t.Fatalf("duplicate import: %s", repeated.Body)
+		}
+
 	})
 }
 

@@ -26,6 +26,14 @@ type productRepositoryStub struct {
 	byAdmin            *productdomain.Product
 }
 
+func (stub *productRepositoryStub) ListImportBatches(prefix string, page, pageSize int) ([]productcontract.ImportBatchOption, int64, error) {
+	return nil, 0, nil
+}
+
+func (stub *productRepositoryStub) ResolveImportBatch(batchID string, categoryIDs []uint) (productcontract.ImportBatchSummary, error) {
+	return productcontract.ImportBatchSummary{}, nil
+}
+
 func (stub *productRepositoryStub) List(filter productcontract.ListFilter) ([]productdomain.Product, int64, error) {
 	stub.storefront = false
 	stub.resellerStorefront = false
@@ -206,7 +214,7 @@ func TestOtherProductQueriesRetainExistingList(t *testing.T) {
 			case "upstream":
 				_, _, err = service.ListForUpstreamSync(nil, true, 1, 20)
 			case "admin":
-				_, _, err = service.ListAdmin("", "", "", "", nil, nil, 0, 1, 20)
+				_, _, err = service.ListAdmin(productcontract.ListFilter{Page: 1, PageSize: 20})
 			}
 			if err != nil {
 				t.Fatal(err)

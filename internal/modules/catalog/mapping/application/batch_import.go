@@ -76,6 +76,7 @@ func (s *Service) BatchImportUpstreamProducts(
 	upstreamProductIDs []uint,
 	categoryID uint,
 	autoCreateCategory bool,
+	batchID string,
 ) ([]BatchUpstreamProductImportOutcome, error) {
 	if len(upstreamProductIDs) == 0 {
 		return nil, nil
@@ -139,10 +140,10 @@ func (s *Service) BatchImportUpstreamProducts(
 		if p, ok := scanned[id]; ok {
 			if importErr = s.ensureNoMapping(connectionID, id); importErr == nil {
 				product := p
-				mapping, importErr = s.importUpstreamProductData(connectionID, conn, adapter, &product, categoryID, "", autoCreateCategory, catMap)
+				mapping, importErr = s.importUpstreamProductData(connectionID, conn, adapter, &product, categoryID, "", autoCreateCategory, catMap, batchID)
 			}
 		} else {
-			mapping, importErr = s.importUpstreamProduct(connectionID, id, categoryID, "", autoCreateCategory, catMap)
+			mapping, importErr = s.importUpstreamProduct(connectionID, id, categoryID, "", autoCreateCategory, catMap, batchID)
 		}
 		outcomes = append(outcomes, BatchUpstreamProductImportOutcome{
 			UpstreamProductID: id,
@@ -155,11 +156,14 @@ func (s *Service) BatchImportUpstreamProducts(
 
 // BatchImportByCategoryResult 按分类批量导入结果
 type BatchImportByCategoryResult struct {
-	Total        int    `json:"total"`
-	SuccessCount int    `json:"success_count"`
-	CategoryID   uint   `json:"category_id"`
-	CategoryName string `json:"category_name,omitempty"`
-	Errors       []struct {
+	ImportBatchID string `json:"import_batch_id"`
+	CreatedCount  int    `json:"created_count"`
+	ExistingCount int    `json:"existing_count"`
+	Total         int    `json:"total"`
+	SuccessCount  int    `json:"success_count"`
+	CategoryID    uint   `json:"category_id"`
+	CategoryName  string `json:"category_name,omitempty"`
+	Errors        []struct {
 		UpstreamProductID uint   `json:"upstream_product_id"`
 		Error             string `json:"error"`
 	} `json:"errors,omitempty"`
@@ -171,6 +175,7 @@ func (s *Service) BatchImportByCategory(
 	upstreamCategoryID uint,
 	autoCreateCategory bool,
 	localCategoryID uint,
+	batchID string,
 ) (*BatchImportByCategoryResult, error) {
 	release, err := acquireBatchImportLock(connectionID)
 	if err != nil {
@@ -211,7 +216,7 @@ func (s *Service) BatchImportByCategory(
 	}
 
 	if len(targetProducts) == 0 {
-		return &BatchImportByCategoryResult{Total: 0, SuccessCount: 0}, nil
+		return &BatchImportByCategoryResult{ImportBatchID: batchID, Total: 0, SuccessCount: 0}, nil
 	}
 
 	// 确定本地分类 ID
@@ -248,21 +253,24 @@ func (s *Service) BatchImportByCategory(
 	// 逐个导入。这里的商品来自上面的一次全量扫描，已经带齐 SKU/内容/图片，
 	// 直接复用，避免每个商品再发一次 GetProduct 触发上游限流。
 	result := &BatchImportByCategoryResult{
-		Total:        len(targetProducts),
-		CategoryID:   categoryID,
-		CategoryName: categoryName,
+		ImportBatchID: batchID,
+		Total:         len(targetProducts),
+		CategoryID:    categoryID,
+		CategoryName:  categoryName,
 	}
 	for i := range targetProducts {
 		p := &targetProducts[i]
 		importErr := s.ensureNoMapping(connectionID, p.ID)
 		if importErr == nil {
-			_, importErr = s.importUpstreamProductData(connectionID, conn, adapter, p, categoryID, "", autoCreateCategory, catMap)
+			_, importErr = s.importUpstreamProductData(connectionID, conn, adapter, p, categoryID, "", autoCreateCategory, catMap, batchID)
 		}
 		if importErr == nil {
+			result.CreatedCount++
 			result.SuccessCount++
 			continue
 		}
 		if errors.Is(importErr, mappingcontract.ErrMappingAlreadyExists) {
+			result.ExistingCount++
 			result.SuccessCount++ // 已映射的算成功
 			continue
 		}

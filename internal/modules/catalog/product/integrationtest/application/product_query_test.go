@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"testing"
 
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
@@ -126,7 +127,7 @@ func TestProductCategoryTreeFilteringBeforePagination(t *testing.T) {
 			}
 		})
 	}
-	rows, total, err := svc.Read.ListAdmin(strconv.FormatUint(uint64(root.ID), 10), "", "", "", nil, nil, 0, 3, 2)
+	rows, total, err := svc.Read.ListAdmin(productcontract.ListFilter{CategoryID: strconv.FormatUint(uint64(root.ID), 10), Page: 3, PageSize: 2})
 	if err != nil || total != 5 || len(rows) != 1 || rows[0].Slug != "tree-product-4" {
 		t.Fatalf("admin must include inactive descendant categories before pagination: rows=%v total=%d err=%v", rows, total, err)
 	}

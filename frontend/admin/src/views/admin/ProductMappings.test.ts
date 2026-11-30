@@ -79,8 +79,8 @@ it.each([false, true])('imports checked products with automatic categories and i
   ] } })
   vi.spyOn(adminAPI, 'getProductMappings').mockResolvedValue({ data: { data: [] } })
   vi.spyOn(adminAPI, 'getUpstreamProducts').mockResolvedValue({ data: { data: {
-    items: [{ id: 101, category_id: 52, title: { 'zh-CN': '测试商品' }, price_amount: '1', is_active: true }],
-    total: 1, mapped_ids: [],
+    items: Array.from({ length: fallback ? 1 : 4 }, (_, i) => ({ id: 101+i, category_id: 52, title: { 'zh-CN': '测试商品' }, price_amount: '1', is_active: true })),
+    total: fallback ? 1 : 4, mapped_ids: [],
   } } })
   vi.spyOn(adminAPI, 'getUpstreamCategories').mockResolvedValue({ data: { data: {
     supported: true, categories: [
@@ -92,7 +92,10 @@ it.each([false, true])('imports checked products with automatic categories and i
   vi.spyOn(adminAPI, 'getUpstreamCategoryCounts').mockResolvedValue({ data: { data: { counts: { 52: 1 } } } })
   const batch = vi.spyOn(adminAPI, 'batchImportUpstreamProducts')
   if (fallback) batch.mockRejectedValue({ response: { status: 404 } })
-  else batch.mockResolvedValue({ data: { data: { success_count: 1, results: [{ upstream_product_id: 101, success: true }] } } })
+  else batch.mockImplementation(async input => {
+    const ids = input.upstream_product_ids as number[]
+    return { data: { data: { import_batch_id: input.import_batch_id, success_count: ids.length, results: ids.map(id => ({ upstream_product_id: id, success: true })) } } }
+  })
   const single = vi.spyOn(adminAPI, 'importUpstreamProduct').mockResolvedValue({ data: { data: {} } })
   const container = document.createElement('div')
   document.body.append(container)
@@ -109,8 +112,9 @@ it.each([false, true])('imports checked products with automatic categories and i
   expect(modal.textContent).toContain('社交账号 / Facebook / 老号')
   modal.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click()
   await flush()
-  ;[...modal.querySelectorAll<HTMLButtonElement>('button')].find(el => el.textContent?.trim() === '导入选中 (1)')!.click()
+  ;[...modal.querySelectorAll<HTMLButtonElement>('button')].find(el => el.textContent?.trim() === `导入选中 (${fallback ? 1 : 4})`)!.click()
   await flush()
-  expect(batch).toHaveBeenCalledWith({ connection_id: 1, upstream_product_ids: [101], auto_create_category: true, category_id: undefined })
-  if (fallback) expect(single).toHaveBeenCalledWith({ connection_id: 1, upstream_product_id: 101, auto_create_category: true, category_id: undefined })
+  expect(batch).toHaveBeenNthCalledWith(1, { import_batch_id: expect.stringMatching(/^[0-9a-f-]{36}$/), connection_id: 1, upstream_product_ids: fallback ? [101] : [101,102,103], auto_create_category: true, category_id: undefined })
+  if (!fallback) expect(batch).toHaveBeenNthCalledWith(2, expect.objectContaining({ import_batch_id: batch.mock.calls[0]?.[0].import_batch_id, upstream_product_ids: [104] }))
+  if (fallback) expect(single).toHaveBeenCalledWith({ import_batch_id: batch.mock.calls[0]?.[0].import_batch_id, connection_id: 1, upstream_product_id: 101, auto_create_category: true, category_id: undefined })
 })

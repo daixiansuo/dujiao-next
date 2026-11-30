@@ -103,9 +103,9 @@ async function request(method: string, path: string, bodyOrOptions?: any, option
     opts = options || {}
   }
 
-  const rejectRequest = (message: string) => {
+  const rejectRequest = (message: string, status?: { httpStatus?: number; businessCode?: number }) => {
     if (!opts.skipErrorNotification) notifyError(message)
-    return Promise.reject(createNotifiedError(message, !opts.skipErrorNotification))
+    return Promise.reject(Object.assign(createNotifiedError(message, !opts.skipErrorNotification), status))
   }
 
   const url = buildUrl(baseURL, path, opts.params)
@@ -176,10 +176,10 @@ async function request(method: string, path: string, bodyOrOptions?: any, option
       if (status === 401 && !isLoginEndpoint(path)) {
         redirectToLogin()
       }
-      return rejectRequest(message)
+      return rejectRequest(message, { httpStatus: response.status })
     }
     const message = t('common.api.responseMissing')
-    return rejectRequest(message)
+    return rejectRequest(message, { httpStatus: response.status })
   }
 
   // HTTP error with JSON body
@@ -189,7 +189,7 @@ async function request(method: string, path: string, bodyOrOptions?: any, option
     if (status === 401 && !isLoginEndpoint(path)) {
       redirectToLogin()
     }
-    return rejectRequest(message)
+    return rejectRequest(message, { httpStatus: response.status })
   }
 
   // Business error check
@@ -198,13 +198,13 @@ async function request(method: string, path: string, bodyOrOptions?: any, option
     const message = data.msg || fallbackMessage
     if (data.status_code === 401 && !isLoginEndpoint(path)) {
       redirectToLogin()
-      return rejectRequest(message)
+      return rejectRequest(message, { businessCode: data.status_code })
     }
     // 合规声明拦截：消息由路由守卫/页面 wrapper 处理，不展示通用 toast
     if (message === 'compliance_required' || message === 'compliance_required_by_super_admin') {
       return Promise.reject(createNotifiedError(message))
     }
-    return rejectRequest(message)
+    return rejectRequest(message, { businessCode: data.status_code })
   }
 
   return { data }

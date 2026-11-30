@@ -13,7 +13,7 @@ const { notifyError, notifySuccess } = vi.hoisted(() => ({
 vi.mock('@/utils/notify', () => ({ notifyError, notifySuccess }))
 vi.mock('@/api/admin', () => ({
   adminAPI: {
-    getProducts: vi.fn(), getCategories: vi.fn(), getSettings: vi.fn(),
+    getProducts: vi.fn(), getProductImportBatches: vi.fn(), getCategories: vi.fn(), getSettings: vi.fn(),
     batchUpdateProductImages: vi.fn(), getMedia: vi.fn(), upload: vi.fn(),
   },
 }))
@@ -86,12 +86,12 @@ const selectAll = async () => {
   document.querySelector<HTMLButtonElement>('thead [role="checkbox"]')!.click()
   await flush()
 }
-const mount = async () => {
+const mount = async (url = '/products') => {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/products', component: Products }],
   })
-  await router.push('/products')
+  await router.push(url)
   await router.isReady()
   const container = document.createElement('div')
   document.body.append(container)
@@ -163,6 +163,57 @@ afterEach(async () => {
   document.body.replaceChildren()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('import batch filter', () => {
+  const batch = '79cb330f-457f-4b77-a8ee-649d4d7fd1db'
+
+  it('opens the batch linked by the import result and clears it on request', async () => {
+    vi.mocked(adminAPI.getProducts).mockResolvedValueOnce({ data: {
+      ...reply([{ ...product(1732), import_batch_id: batch }]).data,
+      import_batch: { id: batch, created_count: 6, deleted_count: 1 },
+    } })
+    await mount('/products?import_batch_id=' + batch)
+    expect(adminAPI.getProducts).toHaveBeenCalledWith(expect.objectContaining({ import_batch_id: batch }))
+    expect(document.body.textContent).toContain('本批新建 6，当前 5，已删除 1')
+    expect(document.body.textContent).toContain('商品 1732')
+    await clickButton('清除批次筛选')
+    expect(adminAPI.getProducts).toHaveBeenLastCalledWith(expect.objectContaining({ import_batch_id: undefined }))
+  })
+
+  it('selects a recent import and combines it with an exact local product ID', async () => {
+    vi.mocked(adminAPI.getProductImportBatches).mockResolvedValue(reply([
+      { id: batch, created_at: '2026-11-30T18:00:00Z', created_count: 2 },
+    ]))
+    await mount()
+    await clickButton('全部导入批次')
+    const option = () => [...document.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')]
+      .find(el => el.textContent?.includes(batch))
+    await vi.waitFor(() => expect(option()).toBeTruthy())
+    vi.mocked(adminAPI.getProducts).mockResolvedValue({
+      data: { ...reply([{ ...product(1732), import_batch_id: batch }]).data,
+        import_batch: { id: batch, created_count: 2, deleted_count: 0 } },
+    })
+    option()!.click()
+    await flush()
+    expect(adminAPI.getProducts).toHaveBeenLastCalledWith(expect.objectContaining({ import_batch_id: batch, page: 1 }))
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="本地商品 ID"]')!
+    input.value = '1732'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flush()
+    expect(adminAPI.getProducts).toHaveBeenLastCalledWith(expect.objectContaining({ import_batch_id: batch, product_id: '1732', page: 1 }))
+    await clickButton('重置')
+    expect(adminAPI.getProducts).toHaveBeenLastCalledWith(expect.objectContaining({ import_batch_id: undefined, product_id: undefined }))
+  })
+
+  it('keeps unrelated rows out if the backend ignores the batch filter', async () => {
+    vi.mocked(adminAPI.getProducts).mockResolvedValueOnce(reply([product(1725)]))
+    await mount('/products?import_batch_id=' + batch)
+    expect(document.body.textContent).not.toContain('商品 1725')
+    expect(notifyError).toHaveBeenCalled()
+  })
 })
 
 describe('product batch images', () => {

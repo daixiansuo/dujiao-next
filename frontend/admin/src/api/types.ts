@@ -2,12 +2,25 @@ export interface ApiResponse<T = unknown> {
   status_code: number
   msg: string
   data: T
+  import_batch?: ImportBatchSummary
   pagination?: {
     page: number
     page_size: number
     total: number
     total_page: number
   }
+}
+
+export interface ImportBatchOption {
+  id: string
+  created_at: string
+  created_count: number
+}
+
+export interface ImportBatchSummary {
+  id: string
+  created_count: number
+  deleted_count: number
 }
 
 // --- Localized JSON (multi-language content) ---
@@ -54,6 +67,9 @@ export interface AdminWholesalePrice {
 }
 
 export interface AdminProduct {
+  import_batch_id?: string
+  mapping_enabled?: boolean
+  upstream_status?: string
   id: number
   category_id: number
   slug: string

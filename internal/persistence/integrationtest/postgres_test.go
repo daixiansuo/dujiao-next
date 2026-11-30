@@ -612,3 +612,50 @@ func TestPostgresProductStorefrontOrder(t *testing.T) {
 		t.Fatalf("PostgreSQL original list must keep newest first after weight: rows=%+v total=%d err=%v", rows, total, err)
 	}
 }
+
+func TestPostgresProductImportBatch(t *testing.T) {
+	db := setupPostgresIntegrationDB(t)
+	cat := categorydomain.Category{Slug: "imported", NameJSON: jsonmap.JSON{"en-US": "Imported"}}
+	if err := db.Create(&cat).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacy := productdomain.Product{CategoryID: cat.ID, Slug: "manual", TitleJSON: jsonmap.JSON{"en-US": "Manual"}}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().DropColumn(&productdomain.Product{}, "ImportBatchID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&productdomain.Product{}); err != nil {
+		t.Fatal(err)
+	}
+	var retained int64
+	if err := db.Model(&productdomain.Product{}).Where("id = ? AND import_batch_id IS NULL", legacy.ID).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("legacy row: %d, %v", retained, err)
+	}
+	repo := productgormstore.NewProductStore(db)
+	batch := "a2c92653-2701-4485-b95d-d15fadc849a8"
+	for _, slug := range []string{"first", "second"} {
+		p := productdomain.Product{CategoryID: cat.ID, Slug: slug, TitleJSON: jsonmap.JSON{"en-US": slug}, ImportBatchID: &batch}
+		if err := repo.Create(&p); err != nil {
+			t.Fatal(err)
+		}
+		if slug == "second" {
+			if err := repo.Delete(fmt.Sprint(p.ID)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	summary, err := repo.ResolveImportBatch("latest", []uint{cat.ID})
+	if err != nil || summary.ID != batch || summary.CreatedCount != 2 || summary.DeletedCount != 1 {
+		t.Fatalf("summary=%+v error=%v", summary, err)
+	}
+	options, count, err := repo.ListImportBatches(batch[:8], 1, 10)
+	if err != nil || count != 1 || len(options) != 1 || options[0].ID != batch || options[0].CreatedAt.IsZero() || options[0].CreatedCount != 2 {
+		t.Fatalf("batch options=%+v count=%d error=%v", options, count, err)
+	}
+	rows, total, err := repo.List(productcontract.ListFilter{ImportBatchID: batch})
+	if err != nil || len(rows) != 1 || total != 1 || rows[0].Slug != "first" {
+		t.Fatalf("filtered rows=%+v total=%d err=%v", rows, total, err)
+	}
+}

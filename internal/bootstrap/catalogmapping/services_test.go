@@ -544,7 +544,7 @@ func TestBatchImportByCategoryReusesListedProducts(t *testing.T) {
 	)
 	defer cleanup()
 
-	result, err := svc.BatchImportByCategory(mapping.ConnectionID, 1, false, 1)
+	result, err := svc.BatchImportByCategory(mapping.ConnectionID, 1, false, 1, "eee85072-ea21-49ef-963b-04b8dd860847")
 	if err != nil {
 		t.Fatalf("BatchImportByCategory returned error: %v", err)
 	}
@@ -601,7 +601,7 @@ func TestBatchImportByIDsScansListAndFallsBackForMissing(t *testing.T) {
 	}
 	ids = append(ids, missingID)
 
-	outcomes, err := svc.BatchImportUpstreamProducts(mapping.ConnectionID, ids, 1, false)
+	outcomes, err := svc.BatchImportUpstreamProducts(mapping.ConnectionID, ids, 1, false, "eee85072-ea21-49ef-963b-04b8dd860847")
 	if err != nil {
 		t.Fatalf("BatchImportUpstreamProducts returned error: %v", err)
 	}

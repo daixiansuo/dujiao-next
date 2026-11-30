@@ -70,6 +70,24 @@ func (r *MappingStore) GetByConnectionAndUpstreamID(connectionID, upstreamProduc
 	return &m, nil
 }
 
+// CheckImportAvailable serializes the final membership check against competing imports.
+// PostgreSQL locks the connection row; SQLite uses its single transaction writer.
+func (r *MappingStore) CheckImportAvailable(connectionID, upstreamProductID uint) error {
+	var row struct{ ID uint }
+	if err := r.db.Table("site_connections").Select("id").Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND deleted_at IS NULL", connectionID).Take(&row).Error; err != nil {
+		return err
+	}
+	existing, err := r.GetByConnectionAndUpstreamID(connectionID, upstreamProductID)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		return mappingcontract.ErrMappingAlreadyExists
+	}
+	return nil
+}
+
 func (r *MappingStore) Create(mapping *mappingdomain.Mapping) error {
 	return r.db.Create(mapping).Error
 }
@@ -109,6 +127,12 @@ func (r *MappingStore) List(filter mappingcontract.ListFilter) ([]mappingdomain.
 	var total int64
 
 	q := r.db.Model(&mappingdomain.Mapping{}).Where("product_mappings.deleted_at IS NULL")
+	if filter.ProductID > 0 {
+		q = q.Where("product_mappings.local_product_id = ?", filter.ProductID)
+	}
+	if filter.ImportBatchID != "" {
+		q = q.Where("product_mappings.local_product_id IN (SELECT id FROM products WHERE deleted_at IS NULL AND import_batch_id = ?)", filter.ImportBatchID)
+	}
 	if filter.ConnectionID > 0 {
 		q = q.Where("connection_id = ?", filter.ConnectionID)
 	}

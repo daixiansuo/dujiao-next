@@ -8,6 +8,8 @@ import (
 
 // ListFilter 是商品映射列表筛选条件。
 type ListFilter struct {
+	ProductID      uint
+	ImportBatchID  string
 	ConnectionID   uint
 	CategoryID     uint
 	CategoryIDs    []uint
@@ -20,6 +22,7 @@ type ListFilter struct {
 
 // MappingRepository 是商品映射持久化端口。
 type MappingRepository interface {
+	CheckImportAvailable(connectionID, upstreamProductID uint) error
 	GetByID(id uint) (*mappingdomain.Mapping, error)
 	GetByLocalProductID(productID uint) (*mappingdomain.Mapping, error)
 	GetByConnectionAndUpstreamID(connectionID, upstreamProductID uint) (*mappingdomain.Mapping, error)
@@ -86,6 +89,7 @@ type ImportTxSKURepository interface {
 
 // ImportTxMappingRepository 是导入事务内的映射写入端口。
 type ImportTxMappingRepository interface {
+	CheckImportAvailable(connectionID, upstreamProductID uint) error
 	Create(mapping *mappingdomain.Mapping) error
 }
 

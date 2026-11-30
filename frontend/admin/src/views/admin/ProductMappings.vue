@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useDebounceFn } from '@vueuse/core'
+import { useTimeoutFn } from '@vueuse/core'
+import ImportBatchFilter from './components/ImportBatchFilter.vue'
+import ImportBatchResult from './components/ImportBatchResult.vue'
 import { adminAPI } from '@/api/admin'
 import type { AdminProductMapping, AdminSiteConnection, AdminCategory, AdminProduct, AdminProductSKU } from '@/api/types'
 import { Button } from '@/components/ui/button'
@@ -32,7 +34,7 @@ const categoryOptions = computed(() => flattenAdminCategories(categories.value).
   selectable: isAdminProductCategorySelectable(item.category, categoryChildCountMap.value),
 })))
 const pagination = reactive({ page: 1, page_size: 20, total: 0, total_page: 1 })
-const filters = reactive({ connection_id: '__all__', category_id: '__all__', upstream_status: '__all__', product_status: '__all__', search: '' })
+const filters = reactive({ connection_id: '__all__', category_id: '__all__', upstream_status: '__all__', product_status: '__all__', search: '', product_id: '', import_batch_id: '' })
 const syncingId = ref<number | null>(null)
 
 // Expand detail
@@ -96,6 +98,8 @@ const upstreamPageSize = 50
 const selectedProductIds = ref<Set<number>>(new Set())
 const importExpandedIds = ref<Set<number>>(new Set())
 const importing = ref(false)
+const batchResult = ref<{ id: string; created: number; existing: number; failed: number; uncertain: number }>()
+
 const importProgress = ref({ done: 0, total: 0, success: 0 })
 
 // Upstream categories (for "by category" mode)
@@ -219,8 +223,10 @@ const fetchCategories = async () => {
   } catch { categories.value = [] }
 }
 
+let mappingRequest = 0
 const fetchMappings = async (page = 1, options: ListFetchOptions = {}) => {
   if (!options.preserveRows) loading.value = true
+  const request = ++mappingRequest
   expandedMappingId.value = null
   detailData.value = null
   selectedMappingIds.value = new Set()
@@ -234,15 +240,19 @@ const fetchMappings = async (page = 1, options: ListFetchOptions = {}) => {
       category_id: normalizeFilterValue(filters.category_id) || undefined,
       upstream_status: us || undefined,
       product_status: ps || undefined,
+      product_id: filters.product_id.trim() || undefined,
+      import_batch_id: filters.import_batch_id || undefined,
       search: filters.search || undefined,
     })
+    if (request !== mappingRequest) return
     mappings.value = (res.data.data as (AdminProductMapping & { product?: AdminProduct })[]) || []
     const p = res.data.pagination
     if (p) { pagination.page = p.page; pagination.page_size = p.page_size; pagination.total = p.total; pagination.total_page = p.total_page }
   } catch {
-    if (!options.preserveRows) mappings.value = []
+    if (request !== mappingRequest) return
+    if (!options.preserveRows) { mappings.value = []; pagination.total = 0; pagination.total_page = 0 }
   } finally {
-    if (!options.preserveRows) loading.value = false
+    if (request === mappingRequest) loading.value = false
   }
 }
 
@@ -260,8 +270,11 @@ const changePageSize = (size: number) => {
   fetchMappings(1)
 }
 
-const handleFilterChange = () => fetchMappings(1)
-const debouncedSearch = useDebounceFn(() => fetchMappings(1), 300)
+const { start: debouncedSearch, stop: cancelSearch } = useTimeoutFn(() => fetchMappings(1), 300, { immediate: false })
+const handleFilterChange = () => {
+  cancelSearch()
+  return fetchMappings(1)
+}
 
 // --- Batch selection ---
 const selectedMappingIds = ref<Set<number>>(new Set())
@@ -592,6 +605,35 @@ const isCategoryAllSelected = (catId: number) => {
   return nonMapped.length > 0 && nonMapped.every(p => selectedProductIds.value.has(p.id))
 }
 
+function importOutcomeUnknown(error: { businessCode?: number; httpStatus?: number; response?: { status?: number } } | undefined): boolean {
+  const status = error?.businessCode ?? error?.httpStatus ?? error?.response?.status
+  return status === undefined || status < 400 || status >= 500
+}
+
+// A lost response may follow a committed import. Read persisted membership before reporting it.
+const reconcileBatch = async (result: NonNullable<typeof batchResult.value>) => {
+  try {
+    const res = await adminAPI.getProducts({ import_batch_id: result.id, page_size: 1 })
+    const batch = res.data.import_batch
+    if (batch?.id !== result.id || batch.created_count < result.created) return
+    const additional = batch.created_count - result.created
+    result.created = batch.created_count
+    const resolved = Math.min(result.uncertain, additional)
+    result.uncertain -= resolved
+    result.existing = Math.max(0, result.existing - (additional - resolved))
+  } catch { /* An unconfirmed result remains visible with the batch link. */ }
+}
+
+function newImportBatchID(): string {
+  if (crypto.randomUUID) return crypto.randomUUID()
+  // Intranet HTTP dashboards may only expose getRandomValues.
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80
+  const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+
 const handleImportCategory = async (catId: number) => {
   if (!importConnectionId.value) return
   // Validate: must have autoCreateCategory or a selected local category
@@ -605,17 +647,21 @@ const handleImportCategory = async (catId: number) => {
     notifyError(t('productMappings.import.uncategorizedNeedsLocalCategory'))
     return
   }
+  const batchID = newImportBatchID()
+  batchResult.value = undefined
   categoryImporting.value = true
   try {
     const res = await adminAPI.batchImportByCategory({
+      import_batch_id: batchID,
       connection_id: Number(importConnectionId.value),
       upstream_category_id: catId,
       auto_create_category: autoCreateCategory.value,
       local_category_id: localCatId || undefined,
     })
-    const data = res.data.data as { total: number; success_count: number; category_name?: string } | null
+    const data = res.data.data as { total: number; success_count: number; import_batch_id: string; created_count: number; existing_count: number; category_name?: string } | null
     const total = data?.total || 0
     const success = data?.success_count || 0
+    if (data?.import_batch_id === batchID) batchResult.value = { id: batchID, created: data.created_count, existing: data.existing_count, failed: total - success, uncertain: 0 }
     if (success === total) {
       notifySuccess(t('productMappings.import.categoryImportSuccess', { success, total }))
     } else {
@@ -627,6 +673,11 @@ const handleImportCategory = async (catId: number) => {
     fetchMappings(1)
     fetchCategories()
   } catch (err: any) {
+    if (importOutcomeUnknown(err)) {
+      batchResult.value = { id: batchID, created: 0, existing: 0, failed: 0, uncertain: 1 }
+      await reconcileBatch(batchResult.value)
+      batchResult.value.uncertain = 1
+    }
     notifyError(err?.response?.data?.message || err?.message)
   } finally { categoryImporting.value = false }
 }
@@ -658,10 +709,13 @@ const handleBatchImport = async () => {
     notifyError(t(inCategoryView ? 'productMappings.import.selectCategoryFirst' : 'productMappings.import.selectCategoryRequired'))
     return
   }
+  const batchID = newImportBatchID()
+  batchResult.value = undefined
   importing.value = true
   importProgress.value = { done: 0, total: ids.length, success: 0 }
-  const allResults: { upstream_product_id: number; success: boolean; error?: string }[] = []
+  const allResults: { upstream_product_id: number; success: boolean; already_exists?: boolean; uncertain?: boolean; error?: string }[] = []
   let successCount = 0
+  let supportsBatch = true
 
   try {
     // 分批导入，每批 BATCH_SIZE 条
@@ -669,55 +723,67 @@ const handleBatchImport = async () => {
       const batchIds = ids.slice(i, i + BATCH_SIZE)
       try {
         const res = await adminAPI.batchImportUpstreamProducts({
+          import_batch_id: batchID,
           connection_id: Number(importConnectionId.value),
           upstream_product_ids: batchIds,
           category_id: categoryId || undefined,
           auto_create_category: autoCreate,
         })
-        const result = res.data.data as { results?: typeof allResults; success_count?: number } | null
+        const result = res.data.data as { results?: typeof allResults; success_count?: number; import_batch_id?: string } | null
+        if (result?.import_batch_id !== batchID) supportsBatch = false
         const batchResults = result?.results || []
         allResults.push(...batchResults)
         successCount += result?.success_count || 0
       } catch (batchErr: any) {
-        if (batchErr?.response?.status === 404) {
+        if ((batchErr?.httpStatus ?? batchErr?.response?.status) === 404) {
           // 后端不支持批量接口，逐条导入
           for (const id of batchIds) {
             try {
-              await adminAPI.importUpstreamProduct({ connection_id: Number(importConnectionId.value), upstream_product_id: id, category_id: categoryId || undefined, auto_create_category: autoCreate })
+              const single = await adminAPI.importUpstreamProduct({ import_batch_id: batchID, connection_id: Number(importConnectionId.value), upstream_product_id: id, category_id: categoryId || undefined, auto_create_category: autoCreate })
+              if (single.data.data?.import_batch_id !== batchID) supportsBatch = false
               allResults.push({ upstream_product_id: id, success: true }); successCount++
             } catch (singleErr: any) {
-              allResults.push({ upstream_product_id: id, success: false, error: singleErr?.response?.data?.message || singleErr?.message })
+              allResults.push({ upstream_product_id: id, success: false, uncertain: importOutcomeUnknown(singleErr), error: singleErr?.response?.data?.message || singleErr?.message })
             }
           }
         } else {
           // 整批失败
           for (const id of batchIds) {
-            allResults.push({ upstream_product_id: id, success: false, error: batchErr?.response?.data?.message || batchErr?.message })
+            allResults.push({ upstream_product_id: id, success: false, uncertain: importOutcomeUnknown(batchErr), error: batchErr?.response?.data?.message || batchErr?.message })
           }
         }
       }
       importProgress.value = { done: Math.min(i + BATCH_SIZE, ids.length), total: ids.length, success: successCount }
     }
 
-    if (successCount === ids.length) {
-      notifySuccess(t('productMappings.import.batchSuccess', { count: successCount }))
+    const existing = allResults.filter(r => r.already_exists).length
+    const uncertain = allResults.filter(r => r.uncertain).length
+    const failed = ids.length - successCount - existing - uncertain
+    if (supportsBatch) {
+      batchResult.value = { id: batchID, created: successCount, existing, failed, uncertain }
+      if (existing || uncertain) await reconcileBatch(batchResult.value)
+    }
+    const confirmed = batchResult.value ?? { created: successCount, existing, failed, uncertain }
+    if (confirmed.created + confirmed.existing === ids.length) {
+      notifySuccess(t('productMappings.import.batchCounts', confirmed))
       closeImportModal()
     } else {
-      const failed = allResults.filter((r) => !r.success)
-      const failedDetails = failed.map((r) => {
+      const failures = allResults.filter((r) => !r.success && !r.already_exists && !r.uncertain)
+      const failedDetails = failures.map((r) => {
         const prod = upstreamProducts.value.find((p) => p.id === r.upstream_product_id)
         const name = prod ? getLocalizedText(prod.title) : `#${r.upstream_product_id}`
         return `${name}: ${r.error || t('productMappings.import.unknownError')}`
       }).join('\n')
       if (successCount > 0) notifySuccess(t('productMappings.import.batchPartial', { success: successCount, total: ids.length }))
-      notifyError(failedDetails)
-      const successIds = new Set(allResults.filter((r) => r.success).map((r) => r.upstream_product_id))
+      if (failedDetails) notifyError(failedDetails)
+      const successIds = new Set(allResults.filter((r) => r.success || r.already_exists).map((r) => r.upstream_product_id))
       selectedProductIds.value = new Set([...selectedProductIds.value].filter(id => !successIds.has(id)))
     }
     // 更新已映射标识
     const newMapped = new Set(mappedUpstreamIds.value)
-    for (const r of allResults) { if (r.success) newMapped.add(r.upstream_product_id) }
+    for (const r of allResults) { if (r.success || r.already_exists) newMapped.add(r.upstream_product_id) }
     mappedUpstreamIds.value = newMapped
+    if (uncertain) fetchUpstreamProducts(importConnectionId.value)
     fetchMappings(1)
   } catch (err: any) { notifyError(err?.response?.data?.message || err?.message) } finally { importing.value = false }
 }
@@ -734,6 +800,8 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
         <Button class="w-full sm:w-auto" @click="openImportModal">{{ t('productMappings.importButton') }}</Button>
       </div>
     </div>
+
+    <ImportBatchResult v-if="batchResult && !showImportModal" v-bind="batchResult" />
 
     <!-- Filter -->
     <div class="rounded-xl border border-border bg-card p-4 shadow-sm">
@@ -777,6 +845,10 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
             @update:modelValue="debouncedSearch"
           />
         </div>
+        <Input v-model="filters.product_id" class="w-full sm:w-36" inputmode="numeric" type="search"
+          :placeholder="t('productMappings.filter.localProductId')" :aria-label="t('productMappings.filter.localProductId')"
+          @update:modelValue="debouncedSearch" @keydown.enter="handleFilterChange" />
+        <ImportBatchFilter :model-value="filters.import_batch_id" @update:model-value="value => { filters.import_batch_id = value; handleFilterChange() }" />
         <Select v-model="filters.upstream_status" @update:modelValue="handleFilterChange">
           <SelectTrigger class="h-9 w-full sm:w-[180px]">
             <SelectValue :placeholder="t('productMappings.filter.upstreamStatusPlaceholder')" />
@@ -1018,6 +1090,7 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
         <DialogHeader>
           <DialogTitle>{{ t('productMappings.importTitle') }}</DialogTitle>
         </DialogHeader>
+        <ImportBatchResult v-if="batchResult" v-bind="batchResult" />
         <div class="space-y-5">
           <!-- Connection selector + view mode toggle -->
           <div class="flex flex-col gap-4 lg:flex-row lg:items-end">
@@ -1101,7 +1174,7 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
                       size="sm"
                       variant="outline"
                       class="h-7 text-xs"
-                      :disabled="categoryImporting || catItem.nonMappedCount === 0"
+                      :disabled="categoryImporting || importing || catItem.nonMappedCount === 0"
                       @click="handleImportCategory(catItem.category.id)"
                     >{{ t('productMappings.import.importCategory') }}</Button>
                   </div>
@@ -1236,7 +1309,7 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
             <span v-else />
             <div class="flex flex-col-reverse gap-3 sm:flex-row">
               <Button variant="outline" class="w-full sm:w-auto" @click="closeImportModal">{{ t('admin.common.cancel') }}</Button>
-              <Button class="w-full sm:w-auto" :disabled="selectedProductIds.size === 0 || !importConnectionId || importing" @click="handleBatchImport">
+              <Button class="w-full sm:w-auto" :disabled="selectedProductIds.size === 0 || !importConnectionId || importing || categoryImporting" @click="handleBatchImport">
                 {{ importing ? t('productMappings.import.importingProgress', { done: importProgress.done, total: importProgress.total, success: importProgress.success }) : t('productMappings.import.submitBatch', { count: selectedProductIds.size }) }}
               </Button>
             </div>

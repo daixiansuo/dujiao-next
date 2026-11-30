@@ -44,6 +44,8 @@ func TestPostgresProductQuickUpdateImages(t *testing.T) {
 	}
 
 	// 前两个商品模拟 batchQuickUpdate 逐个更新，第三个商品验证更新范围。
+	rate := money.FromDecimal(decimal.NewFromInt(12))
+	batch := "54af10bc-056e-4980-a61b-4db48db4ab66"
 	before := make([]*productdomain.Product, 3)
 	ids := make([]string, len(before))
 	for index := range before {
@@ -59,19 +61,20 @@ func TestPostgresProductQuickUpdateImages(t *testing.T) {
 			WholesalePrices: productdomain.WholesalePriceTiers{
 				{MinQuantity: 5, UnitPrice: money.FromDecimal(decimal.NewFromInt(80))},
 			},
-			Images:              jsonslice.Strings{"/uploads/pg-old-" + suffix + "-cover.png", "/uploads/pg-old-" + suffix + "-detail.png"},
-			Tags:                jsonslice.Strings{"keep-tag-" + suffix, "保留标签"},
-			PurchaseType:        constants.ProductPurchaseMember,
-			MinPurchaseQuantity: 2,
-			MaxPurchaseQuantity: 8,
-			StockDisplayMode:    constants.ProductStockDisplayHidden,
-			FulfillmentType:     constants.FulfillmentTypeManual,
-			ManualStockTotal:    12 + index,
-			ManualStockLocked:   2,
-			ManualStockSold:     3,
-			IsAffiliateEnabled:  true,
-			IsActive:            index != 1,
-			SortOrder:           30 + index,
+			Images:               jsonslice.Strings{"/uploads/pg-old-" + suffix + "-cover.png", "/uploads/pg-old-" + suffix + "-detail.png"},
+			Tags:                 jsonslice.Strings{"keep-tag-" + suffix, "保留标签"},
+			PurchaseType:         constants.ProductPurchaseMember,
+			MinPurchaseQuantity:  2,
+			MaxPurchaseQuantity:  8,
+			StockDisplayMode:     constants.ProductStockDisplayHidden,
+			FulfillmentType:      constants.FulfillmentTypeManual,
+			ManualStockTotal:     12 + index,
+			ManualStockLocked:    2,
+			ManualStockSold:      3,
+			AffiliateRatePercent: &rate,
+			ImportBatchID:        &batch,
+			IsActive:             index != 1,
+			SortOrder:            30 + index,
 		}
 		if err := productRepo.Create(product); err != nil {
 			t.Fatalf("create postgres product %q failed: %v", product.Slug, err)

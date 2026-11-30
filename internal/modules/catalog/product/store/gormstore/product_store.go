@@ -71,10 +71,57 @@ func (r *ProductStore) ListForResellerStorefront(filter productcontract.ListFilt
 		products.created_at DESC, products.id DESC`)
 }
 
+// ListImportBatches derives picker options from the same durable product membership.
+func (r *ProductStore) ListImportBatches(prefix string, page, pageSize int) ([]productcontract.ImportBatchOption, int64, error) {
+	query := r.db.Model(&productdomain.Product{}).Where("import_batch_id IS NOT NULL")
+	if prefix != "" {
+		query = query.Where("import_batch_id LIKE ?", prefix+"%")
+	}
+	var total int64
+	if err := query.Session(&gorm.Session{}).Distinct("import_batch_id").Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	// Keep the first product's timestamp in its native type on both SQLite and PostgreSQL.
+	members := query.Select(`id, import_batch_id, created_at,
+		ROW_NUMBER() OVER (PARTITION BY import_batch_id ORDER BY created_at, id) AS position,
+		COUNT(*) OVER (PARTITION BY import_batch_id) AS created_count`)
+	var options []productcontract.ImportBatchOption
+	rows := r.db.Table("(?) AS batches", members).Where("position = 1").
+		Select("import_batch_id AS id, created_at, created_count").
+		Order("created_at DESC, batches.id DESC")
+	err := gormutil.ApplyPagination(rows, page, pageSize).Scan(&options).Error
+	return options, total, err
+}
+
+// ResolveImportBatch includes deleted members so a cleanup cannot make an older batch look new.
+func (r *ProductStore) ResolveImportBatch(batchID string, categoryIDs []uint) (productcontract.ImportBatchSummary, error) {
+	query := r.db.Model(&productdomain.Product{}).Where("import_batch_id IS NOT NULL")
+	if batchID == "latest" {
+		if len(categoryIDs) > 0 {
+			matching := r.db.Model(&productdomain.Product{}).Select("import_batch_id").Where("category_id IN ?", categoryIDs)
+			query = query.Where("import_batch_id IN (?)", matching)
+		}
+		query = query.Order("MIN(created_at) DESC, MIN(id) DESC")
+	} else {
+		query = query.Where("import_batch_id = ?", batchID)
+	}
+	var result productcontract.ImportBatchSummary
+	err := query.Select("import_batch_id AS id, COUNT(*) AS created_count, COUNT(deleted_at) AS deleted_count").
+		Group("import_batch_id").Limit(1).Scan(&result).Error
+	return result, err
+}
+
 func (r *ProductStore) list(filter productcontract.ListFilter, order string) ([]productdomain.Product, int64, error) {
 	var products []productdomain.Product
 
 	query := r.db.Model(&productdomain.Product{}).Where("products.deleted_at IS NULL")
+	if filter.ProductID != 0 {
+		query = query.Where("products.id = ?", filter.ProductID)
+	}
+	if filter.ImportBatchID != "" {
+		query = query.Where("products.import_batch_id = ?", filter.ImportBatchID)
+		order = "products.id ASC"
+	}
 	if filter.WithCategory {
 		query = query.Preload("Category", "deleted_at IS NULL")
 	}

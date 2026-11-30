@@ -388,6 +388,7 @@ export const adminAPI = {
   deleteMedia: (id: number) => api.delete(`/admin/media/${id}`),
   batchDeleteMedia: (ids: number[]) => api.post('/admin/media/batch-delete', { ids }),
 
+  getProductImportBatches: (params: { page: number; page_size: number; prefix?: string }) => api.get('/admin/product-import-batches', { params }),
   getProducts: (params?: Record<string, unknown>) => api.get('/admin/products', { params }),
   getProduct: (id: number) => api.get(`/admin/products/${id}`),
   createProduct: (data: Partial<AdminProduct>) => api.post('/admin/products', data),

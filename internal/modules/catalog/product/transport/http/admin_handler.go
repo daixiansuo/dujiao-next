@@ -3,7 +3,7 @@ package producthttp
 import (
 	"encoding/json"
 	"errors"
-	"github.com/dujiao-next/internal/shared/jsonslice"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -18,15 +18,19 @@ import (
 	"github.com/dujiao-next/internal/modules/catalog/product/manualform"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
 	"github.com/dujiao-next/internal/platform/http/response"
+	"github.com/dujiao-next/internal/shared/jsonslice"
 	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
 
 // ProductQueries 是后台商品列表/详情读取所需的最小用例接口。
 type ProductQueries interface {
-	ListAdmin(categoryID, search, fulfillmentType, stockStatus string, hasWholesalePrices, isActive *bool, lowStockThreshold int, page, pageSize int) ([]productdomain.Product, int64, error)
+	ListImportBatches(prefix string, page, pageSize int) ([]productcontract.ImportBatchOption, int64, error)
+	ResolveImportBatch(batchID, categoryID string) (productcontract.ImportBatchSummary, error)
+	ListAdmin(filter productcontract.ListFilter) ([]productdomain.Product, int64, error)
 	GetAdminByID(id string) (*productdomain.Product, error)
 	ApplyAutoStockCounts(products []productdomain.Product) error
 }
@@ -91,9 +95,30 @@ func NewAdminProductHandler(
 	}
 }
 
+// ListImportBatches returns the batches that actually created local products.
+func (h *AdminProductHandler) ListImportBatches(c *gin.Context) {
+	page, pageSize := ginutil.ParsePagination(c)
+	prefix := strings.ToLower(strings.TrimSpace(c.Query("prefix")))
+	if len(prefix) > 36 || strings.Trim(prefix, "0123456789abcdef-") != "" {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", nil)
+		return
+	}
+	items, total, err := h.products.ListImportBatches(prefix, page, pageSize)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.product_fetch_failed", err)
+		return
+	}
+	response.SuccessWithPage(c, items, response.BuildPagination(page, pageSize, total))
+}
+
 // GetAdminProducts 获取商品列表 (Admin)
 func (h *AdminProductHandler) GetAdminProducts(c *gin.Context) {
 	page, pageSize := ginutil.ParsePagination(c)
+	productID, err := ginutil.ParseQueryUint(c.Query("product_id"), true)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", err)
+		return
+	}
 	categoryID := c.Query("category_id")
 	search := c.Query("search")
 	fulfillmentType := strings.TrimSpace(c.Query("fulfillment_type"))
@@ -121,11 +146,57 @@ func (h *AdminProductHandler) GetAdminProducts(c *gin.Context) {
 		return
 	}
 
+	var batch *productcontract.ImportBatchSummary
+	batchID := ""
+	if raw, specified := c.GetQueryArray("import_batch_id"); specified {
+		if len(raw) != 1 {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", nil)
+			return
+		}
+		requested := raw[0]
+		if requested != "latest" {
+			id, parseErr := uuid.Parse(requested)
+			if parseErr != nil || id.Version() != 4 || id.String() != strings.ToLower(requested) {
+				ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", nil)
+				return
+			}
+			requested = id.String()
+		}
+		if categoryID != "" {
+			if id, e := strconv.ParseUint(categoryID, 10, 64); e != nil || id == 0 {
+				ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", nil)
+				return
+			}
+		}
+		result, err := h.products.ResolveImportBatch(requested, categoryID)
+		if err != nil {
+			ginutil.RespondError(c, response.CodeInternal, "error.product_fetch_failed", err)
+			return
+		}
+		batch = &result
+		batchID = result.ID
+		if batchID == "" {
+			respondBatchPage(c, []productdomain.Product{}, response.BuildPagination(page, pageSize, 0), batch)
+			return
+		}
+	}
 	lowStockThreshold := 0
 	if h.settings != nil {
 		lowStockThreshold = h.settings.GetDashboardLowStockThreshold()
 	}
-	products, total, err := h.products.ListAdmin(categoryID, search, fulfillmentType, stockStatus, hasWholesalePrices, isActive, lowStockThreshold, page, pageSize)
+	products, total, err := h.products.ListAdmin(productcontract.ListFilter{
+		Page:               page,
+		PageSize:           pageSize,
+		CategoryID:         categoryID,
+		Search:             search,
+		FulfillmentType:    fulfillmentType,
+		StockStatus:        stockStatus,
+		LowStockThreshold:  lowStockThreshold,
+		ImportBatchID:      batchID,
+		ProductID:          productID,
+		HasWholesalePrices: hasWholesalePrices,
+		IsActive:           isActive,
+	})
 	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.product_fetch_failed", err)
 		return
@@ -139,7 +210,15 @@ func (h *AdminProductHandler) GetAdminProducts(c *gin.Context) {
 	h.applyUpstreamDisplayTypes(products)
 
 	pagination := response.BuildPagination(page, pageSize, total)
+	if batch != nil {
+		respondBatchPage(c, products, pagination, batch)
+		return
+	}
 	response.SuccessWithPage(c, products, pagination)
+}
+
+func respondBatchPage(c *gin.Context, products []productdomain.Product, pagination response.Pagination, batch *productcontract.ImportBatchSummary) {
+	c.JSON(http.StatusOK, gin.H{"status_code": 0, "msg": "success", "data": products, "pagination": pagination, "import_batch": batch})
 }
 
 func parseTriStateBoolFilter(raw string) (*bool, error) {
@@ -628,6 +707,8 @@ func (h *AdminProductHandler) applyUpstreamDisplayTypes(products []productdomain
 			continue
 		}
 		p := &products[idx]
+		p.MappingEnabled = &mp.IsActive
+		p.UpstreamStatus = mp.UpstreamStatus
 
 		displayType := mp.UpstreamFulfillmentType
 		if displayType != constants.FulfillmentTypeAuto {

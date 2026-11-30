@@ -402,13 +402,13 @@ func TestBatchImportMarkupModeIsolation(t *testing.T) {
 					t.Fatal(err)
 				}
 				if byCategory {
-					result, importErr := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1)
+					result, importErr := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1, "eee85072-ea21-49ef-963b-04b8dd860847")
 					err = importErr
 					if mode == "fixed_amount" && (result == nil || result.SuccessCount != 1) {
 						t.Fatalf("batch category: %+v, %v", result, err)
 					}
 				} else {
-					result, importErr := svc.BatchImportUpstreamProducts(mapping.ConnectionID, []uint{102}, 1, false)
+					result, importErr := svc.BatchImportUpstreamProducts(mapping.ConnectionID, []uint{102}, 1, false, "eee85072-ea21-49ef-963b-04b8dd860847")
 					err = importErr
 					if mode == "fixed_amount" && (len(result) != 1 || result[0].Err != nil) {
 						t.Fatalf("batch IDs: %+v, %v", result, err)
@@ -1066,7 +1066,7 @@ func TestUpstreamFullScansUseConfiguredPageSize(t *testing.T) {
 						t.Fatalf("counts = %v total = %d err = %v", counts, total, err)
 					}
 				case "category import":
-					result, err := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1)
+					result, err := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1, "eee85072-ea21-49ef-963b-04b8dd860847")
 					if err != nil || result == nil || result.Total != len(products) || result.SuccessCount != len(products) {
 						t.Fatalf("category import result = %+v err = %v", result, err)
 					}
@@ -1075,7 +1075,7 @@ func TestUpstreamFullScansUseConfiguredPageSize(t *testing.T) {
 					for i := range ids {
 						ids[i] = products[i].ID
 					}
-					results, err := svc.BatchImportUpstreamProducts(mapping.ConnectionID, ids, 1, false)
+					results, err := svc.BatchImportUpstreamProducts(mapping.ConnectionID, ids, 1, false, "eee85072-ea21-49ef-963b-04b8dd860847")
 					if err != nil || len(results) != len(ids) {
 						t.Fatalf("batch results = %d err = %v", len(results), err)
 					}

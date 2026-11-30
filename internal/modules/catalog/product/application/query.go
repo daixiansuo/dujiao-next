@@ -16,6 +16,8 @@ import (
 
 // ProductRepository 是读取应用服务所需的最小商品持久化端口。
 type ProductRepository interface {
+	ListImportBatches(prefix string, page, pageSize int) ([]productcontract.ImportBatchOption, int64, error)
+	ResolveImportBatch(batchID string, categoryIDs []uint) (productcontract.ImportBatchSummary, error)
 	ListForStorefront(filter productcontract.ListFilter) ([]productdomain.Product, int64, error)
 	ListForResellerStorefront(filter productcontract.ListFilter) ([]productdomain.Product, int64, error)
 	List(filter productcontract.ListFilter) ([]productdomain.Product, int64, error)
@@ -171,27 +173,33 @@ func (s *Service) GetPublicBySlugForTenant(tenant reseller.TenantContext, resell
 	return item, nil
 }
 
+func (s *Service) ListImportBatches(prefix string, page, pageSize int) ([]productcontract.ImportBatchOption, int64, error) {
+	return s.products.ListImportBatches(prefix, page, pageSize)
+}
+
+func (s *Service) ResolveImportBatch(batchID, categoryID string) (productcontract.ImportBatchSummary, error) {
+	var ids []uint
+	if batchID == "latest" {
+		var err error
+		ids, err = expandCategoryIDs(s.categories, categoryID, false)
+		if err != nil {
+			return productcontract.ImportBatchSummary{}, err
+		}
+	}
+	return s.products.ResolveImportBatch(batchID, ids)
+}
+
 // ListAdmin 获取后台商品列表
 // isActive 为三态上架筛选：nil=不限，true=仅已上架，false=仅已下架。
-func (s *Service) ListAdmin(categoryID, search, fulfillmentType, stockStatus string, hasWholesalePrices, isActive *bool, lowStockThreshold int, page, pageSize int) ([]productdomain.Product, int64, error) {
-	categoryIDs, err := expandCategoryIDs(s.categories, categoryID, false)
+func (s *Service) ListAdmin(filter productcontract.ListFilter) ([]productdomain.Product, int64, error) {
+	categoryIDs, err := expandCategoryIDs(s.categories, filter.CategoryID, false)
 	if err != nil {
 		return nil, 0, err
 	}
-	filter := productcontract.ListFilter{
-		Page:               page,
-		PageSize:           pageSize,
-		CategoryID:         categoryID,
-		CategoryIDs:        categoryIDs,
-		Search:             search,
-		FulfillmentType:    strings.TrimSpace(fulfillmentType),
-		StockStatus:        normalizeStockStatus(stockStatus),
-		HasWholesalePrices: hasWholesalePrices,
-		IsActive:           isActive,
-		LowStockThreshold:  lowStockThreshold,
-		OnlyActive:         false,
-		WithCategory:       true,
-	}
+	filter.CategoryIDs = categoryIDs
+	filter.FulfillmentType = strings.TrimSpace(filter.FulfillmentType)
+	filter.StockStatus = normalizeStockStatus(filter.StockStatus)
+	filter.WithCategory = true
 	return s.products.List(filter)
 }
 

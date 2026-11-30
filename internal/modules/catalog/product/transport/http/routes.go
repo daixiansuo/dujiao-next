@@ -16,6 +16,7 @@ func RegisterAdminRoutes(admin gin.IRoutes, handler *AdminProductHandler) {
 	if admin == nil || handler == nil {
 		panic("catalog product admin routes: required dependency is nil")
 	}
+	admin.GET("/product-import-batches", handler.ListImportBatches)
 	admin.GET("/products", handler.GetAdminProducts)
 	admin.GET("/products/:id", handler.GetAdminProduct)
 	admin.POST("/products", handler.CreateProduct)

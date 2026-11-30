@@ -20,6 +20,7 @@ import (
 
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
@@ -948,6 +949,127 @@ func TestBatchUpdateProductImagesHandlesHundredProducts(t *testing.T) {
 	for _, product := range products {
 		if after := loadBatchImagesProduct(t, db, product.ID); !reflect.DeepEqual(after.Images, images) {
 			t.Fatalf("product %d image order/content want %v, got %v", product.ID, images, after.Images)
+		}
+	}
+}
+
+func TestAdminImportBatchMembership(t *testing.T) {
+	h, db := setupAdminProductHandlerTest(t)
+	const a = "3351a0cd-bde0-40c9-bdf3-24ecfcc71bc4"
+	const b = "5f985cef-4324-4fe0-9945-b00b1118229e"
+	batchA, batchB := a, b
+	now := time.Now().UTC().Truncate(time.Second)
+	seed := func(slug string, batch *string, offset int) productdomain.Product {
+		t.Helper()
+		p := productdomain.Product{Slug: slug, TitleJSON: jsonmap.JSON{"zh-CN": slug}, ImportBatchID: batch, CreatedAt: now.Add(time.Duration(offset) * time.Second)}
+		if err := db.Create(&p).Error; err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	legacy := seed("manual", nil, 1)
+	// Exercise the additive migration on an existing SQLite catalog row.
+	if err := db.Migrator().DropIndex(&productdomain.Product{}, "idx_products_import_batch_id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE products DROP COLUMN import_batch_id").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&productdomain.Product{}); err != nil {
+		t.Fatal(err)
+	}
+	var retained int64
+	if err := db.Model(&productdomain.Product{}).Where("id = ? AND import_batch_id IS NULL", legacy.ID).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("legacy row: %d, %v", retained, err)
+	}
+	seed("a-first", &batchA, 2)
+	b1 := seed("b-first", &batchB, 3)
+	b2 := seed("b-second", &batchB, 4)
+	b3 := seed("b-deleted", &batchB, 5)
+	seed("a-final", &batchA, 6)
+	store := productgormstore.NewProductStore(db)
+	if err := store.Delete(fmt.Sprint(b3.ID)); err != nil {
+		t.Fatal(err)
+	}
+	b1.ImportBatchID = &batchA
+	if err := store.Update(&b1); err != nil {
+		t.Fatal(err)
+	}
+	query := func(params string) (int, string, int, int, []productdomain.Product) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/products?"+params, nil)
+		h.GetAdminProducts(c)
+		var got struct {
+			Code  int `json:"status_code"`
+			Batch struct {
+				ID      string
+				Created int `json:"created_count"`
+				Deleted int `json:"deleted_count"`
+			} `json:"import_batch"`
+			Data []productdomain.Product
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Code, got.Batch.ID, got.Batch.Created, got.Batch.Deleted, got.Data
+	}
+	code, id, total, deleted, rows := query("import_batch_id=latest&page_size=1")
+	if code != 0 || id != b || total != 3 || deleted != 1 || len(rows) != 1 || rows[0].ID != b1.ID || rows[0].ImportBatchID == nil || *rows[0].ImportBatchID != b {
+		t.Fatalf("latest: %d %q %d %d %+v", code, id, total, deleted, rows)
+	}
+	code, id, _, _, rows = query("import_batch_id=" + b + "&page=2&page_size=1")
+	if code != 0 || id != b || len(rows) != 1 || rows[0].ID != b2.ID {
+		t.Fatalf("pinned: %d %q %+v", code, id, rows)
+	}
+	code, id, _, _, rows = query("import_batch_id=latest&category_id=999999")
+	if code != 0 || id != "" || len(rows) != 0 {
+		t.Fatalf("empty category leaked products: %d %q %+v", code, id, rows)
+	}
+	code, _, _, _, rows = query(fmt.Sprintf("product_id=%d&import_batch_id=%s", b2.ID, b))
+	if code != 0 || len(rows) != 1 || rows[0].ID != b2.ID {
+		t.Fatalf("combined product and batch filter: %d %+v", code, rows)
+	}
+	code, _, _, _, rows = query(fmt.Sprintf("product_id=%d&import_batch_id=%s", legacy.ID, b))
+	if code != 0 || len(rows) != 0 {
+		t.Fatalf("legacy item matched batch: %d %+v", code, rows)
+	}
+	for _, tc := range []struct {
+		params      string
+		code, total int
+		batch       string
+		count       int64
+	}{
+		{"page_size=1", 0, 2, b, 3},
+		{"page_size=1&page=2", 0, 2, a, 2},
+		{"prefix=" + strings.ToUpper(a[:8]), 0, 1, a, 2},
+		{"prefix=ffff", 0, 0, "", 0},
+		{"prefix=%25", 400, 0, "", 0},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/product-import-batches?"+tc.params, nil)
+		h.ListImportBatches(c)
+		var response struct {
+			Code       int `json:"status_code"`
+			Data       []productcontract.ImportBatchOption
+			Pagination struct{ Total int }
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != tc.code || response.Pagination.Total != tc.total ||
+			(tc.batch == "" && len(response.Data) != 0) ||
+			(tc.batch != "" && (len(response.Data) != 1 || response.Data[0].ID != tc.batch ||
+				response.Data[0].CreatedAt.IsZero() || response.Data[0].CreatedCount != tc.count)) {
+			t.Fatalf("batch options %q: %+v", tc.params, response)
+		}
+	}
+	for _, params := range []string{"product_id=0", "product_id=abc", "import_batch_id=bad", "import_batch_id=", "import_batch_id=latest&category_id=bad", "import_batch_id=" + b + "&import_batch_id=" + a} {
+		code, _, _, _, _ := query(params)
+		if code != 400 {
+			t.Fatalf("%s: got %d", params, code)
 		}
 	}
 }

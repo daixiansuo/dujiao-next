@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
-import { useDebounceFn } from '@vueuse/core'
+import { useTimeoutFn } from '@vueuse/core'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
-import type { AdminProduct, AdminCategory, AdminProductSKU } from '@/api/types'
+import type { AdminProduct, AdminCategory, AdminProductSKU, ImportBatchSummary } from '@/api/types'
+import ImportBatchFilter from './components/ImportBatchFilter.vue'
 import IdCell from '@/components/IdCell.vue'
 import { getFirstImageUrl } from '@/utils/image'
 import { formatMoney, getLocalizedText } from '@/utils/format'
@@ -27,12 +28,16 @@ import { formatWholesaleTierScopeLabel, wholesaleTierScopeValue } from '@/utils/
 const { t, locale } = useI18n()
 const loading = ref(false)
 const searchQuery = ref('')
+const productIdQuery = ref('')
 const stockStatus = ref('all')
 const statusFilter = ref('all')
 const wholesaleStatus = ref('all')
 const categoryFilter = ref('all')
 const route = useRoute()
 const router = useRouter()
+const importBatchId = computed(() => String(route.query.import_batch_id ?? '').toLowerCase())
+const importBatch = ref<ImportBatchSummary>()
+let productRequest = 0
 
 const showModal = ref(false)
 const editingProductId = ref<number | null>(null)
@@ -309,6 +314,7 @@ const autoStockBadgeClass = (product: AdminProduct) => {
 }
 
 const fetchProducts = async (options: ListFetchOptions = {}) => {
+  const request = ++productRequest
   if (!options.preserveRows) loading.value = true
   selectedIds.value = new Set()
   try {
@@ -316,19 +322,38 @@ const fetchProducts = async (options: ListFetchOptions = {}) => {
       page: pagination.page,
       page_size: pagination.page_size,
       search: searchQuery.value,
+      product_id: productIdQuery.value.trim() || undefined,
       stock_status: stockStatus.value,
+      import_batch_id: importBatchId.value || undefined,
       is_active: statusQueryValue(),
       wholesale: wholesaleStatus.value,
       category_id: categoryFilter.value === 'all' ? undefined : categoryFilter.value,
     })
-    products.value = res.data.data || []
+    if (request !== productRequest) return
+    const batch = res.data.import_batch
+    const rows: AdminProduct[] = res.data.data || []
+    if (importBatchId.value) {
+      const emptyBatch = batch?.id === '' && !rows.length && batch.created_count === 0
+      const matchingBatch = batch?.id === importBatchId.value && rows.every(p => p.import_batch_id === batch.id)
+      if (!emptyBatch && !matchingBatch) {
+        products.value = []
+        importBatch.value = undefined
+        Object.assign(pagination, { total: 0, total_page: 0 })
+        notifyError(t('productMappings.import.batchUnsupported'))
+        return
+      }
+    }
+    importBatch.value = batch
+    products.value = rows
     if (res.data.pagination) {
       Object.assign(pagination, res.data.pagination)
     }
   } catch (err) {
-    if (!options.preserveRows) products.value = []
+    if (request !== productRequest) return
+    importBatch.value = undefined
+    if (!options.preserveRows || importBatchId.value) products.value = []
   } finally {
-    if (!options.preserveRows) loading.value = false
+    if (request === productRequest) loading.value = false
   }
 }
 
@@ -369,10 +394,11 @@ const fetchSiteCurrency = async () => {
 }
 
 const handleSearch = () => {
+  cancelSearch()
   pagination.page = 1
   fetchProducts()
 }
-const debouncedSearch = useDebounceFn(handleSearch, 300)
+const { start: debouncedSearch, stop: cancelSearch } = useTimeoutFn(handleSearch, 300, { immediate: false })
 
 // 上架状态三态：'all' 不下发参数，'active' → is_active=1，'inactive' → is_active=0
 const statusQueryValue = () => {
@@ -411,14 +437,16 @@ const handleWholesaleStatusChange = () => {
 }
 
 const resetFilters = () => {
+  cancelSearch()
   searchQuery.value = ''
+  productIdQuery.value = ''
   stockStatus.value = 'all'
   statusFilter.value = 'all'
   wholesaleStatus.value = 'all'
   categoryFilter.value = 'all'
   pagination.page = 1
-  if (route.query.wholesale !== undefined) {
-    router.replace({ query: { ...route.query, wholesale: undefined } })
+  if (route.query.wholesale !== undefined || importBatchId.value) {
+    router.replace({ query: { ...route.query, wholesale: undefined, import_batch_id: undefined } })
   } else {
     fetchProducts({ preserveRows: true })
   }
@@ -559,8 +587,9 @@ watch(
 )
 
 watch(
-  () => route.query.wholesale,
-  (value) => {
+  [() => route.query.wholesale, importBatchId],
+  ([value]) => {
+    importBatch.value = undefined
     syncWholesaleStatusFromRoute(value)
     pagination.page = 1
     fetchProducts()
@@ -573,6 +602,12 @@ watch(
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <h1 class="text-2xl font-semibold">{{ t('admin.products.title') }}</h1>
       <Button class="w-full sm:w-auto" @click="openCreateModal">{{ t('admin.products.create') }}</Button>
+    </div>
+
+    <div v-if="importBatchId" class="flex flex-wrap items-center gap-3 text-sm">
+      <span>{{ t('productMappings.import.batchLabel') }} <code>{{ importBatchId }}</code></span>
+      <span v-if="importBatch">{{ t('productMappings.import.members', { created: importBatch.created_count, current: importBatch.created_count - importBatch.deleted_count, deleted: importBatch.deleted_count }) }}</span>
+      <Button size="sm" variant="outline" @click="router.replace({ query: { ...route.query, import_batch_id: undefined } })">{{ t('productMappings.import.clearBatch') }}</Button>
     </div>
 
     <div class="rounded-xl border border-border bg-card p-4 shadow-sm">
@@ -592,6 +627,11 @@ watch(
             @keydown.enter="handleSearch"
           />
         </div>
+        <Input v-model="productIdQuery" class="w-full sm:w-36" inputmode="numeric" type="search"
+          :placeholder="t('productMappings.filter.localProductId')" :aria-label="t('productMappings.filter.localProductId')"
+          @update:modelValue="debouncedSearch" @keydown.enter="handleSearch" />
+        <ImportBatchFilter :model-value="importBatchId"
+          @update:model-value="router.replace({ query: { ...route.query, import_batch_id: $event || undefined } })" />
         <div class="w-full md:w-56">
           <Select v-model="stockStatus" @update:modelValue="handleSearch">
             <SelectTrigger class="h-9 w-full">

@@ -3,6 +3,7 @@ package mappinghttp
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/dujiao-next/internal/i18n"
 	categoryapp "github.com/dujiao-next/internal/modules/catalog/category/application"
@@ -16,6 +17,7 @@ import (
 	"github.com/dujiao-next/internal/upstream"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // ProductMappingService 是后台商品映射端点所需的最小用例接口。
@@ -23,8 +25,8 @@ type ProductMappingService interface {
 	List(filter mappingcontract.ListFilter) ([]mappingdomain.Mapping, int64, error)
 	GetByID(id uint) (*mappingdomain.Mapping, error)
 	GetSKUMappings(mappingID uint) ([]mappingdomain.SKUMapping, error)
-	ImportUpstreamProductWithAutoCategory(connectionID, upstreamProductID, categoryID uint, slug string, autoCreateCategory bool) (*mappingdomain.Mapping, error)
-	BatchImportUpstreamProducts(connectionID uint, upstreamProductIDs []uint, categoryID uint, autoCreateCategory bool) ([]mappingapp.BatchUpstreamProductImportOutcome, error)
+	ImportUpstreamProductWithAutoCategory(connectionID, upstreamProductID, categoryID uint, slug string, autoCreateCategory bool, batchID string) (*mappingdomain.Mapping, error)
+	BatchImportUpstreamProducts(connectionID uint, upstreamProductIDs []uint, categoryID uint, autoCreateCategory bool, batchID string) ([]mappingapp.BatchUpstreamProductImportOutcome, error)
 	SyncProduct(mappingID uint) error
 	SetActive(id uint, active bool) error
 	Delete(id uint) error
@@ -32,7 +34,7 @@ type ProductMappingService interface {
 	GetMappedUpstreamIDs(connectionID uint) ([]uint, error)
 	ListUpstreamCategories(connectionID uint) ([]upstream.UpstreamCategory, bool, error)
 	ListUpstreamCategoryCounts(ctx context.Context, connectionID uint) (map[uint]int, int, error)
-	BatchImportByCategory(connectionID, upstreamCategoryID uint, autoCreateCategory bool, localCategoryID uint) (*mappingapp.BatchImportByCategoryResult, error)
+	BatchImportByCategory(connectionID, upstreamCategoryID uint, autoCreateCategory bool, localCategoryID uint, batchID string) (*mappingapp.BatchImportByCategoryResult, error)
 }
 
 // AdminHandler 处理后台商品映射管理请求。
@@ -52,6 +54,19 @@ func NewAdminHandler(service ProductMappingService) *AdminHandler {
 func (h *AdminHandler) GetProductMappings(c *gin.Context) {
 	page, pageSize := ginutil.ParsePagination(c)
 
+	productID, err := ginutil.ParseQueryUint(c.Query("product_id"), true)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", err)
+		return
+	}
+	batchID := strings.ToLower(strings.TrimSpace(c.Query("import_batch_id")))
+	if batchID != "" {
+		id, err := uuid.Parse(batchID)
+		if err != nil || id.Version() != 4 || id.String() != batchID {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", nil)
+			return
+		}
+	}
 	connectionID, _ := ginutil.ParseQueryUint(c.Query("connection_id"), false)
 	categoryID, err := ginutil.ParseQueryUint(c.Query("category_id"), false)
 	if err != nil {
@@ -79,6 +94,8 @@ func (h *AdminHandler) GetProductMappings(c *gin.Context) {
 
 	mappings, total, err := h.service.List(mappingcontract.ListFilter{
 		ConnectionID:   connectionID,
+		ProductID:      productID,
+		ImportBatchID:  batchID,
 		CategoryID:     categoryID,
 		UpstreamStatus: upstreamStatus,
 		ProductStatus:  productStatus,
@@ -128,6 +145,7 @@ func (h *AdminHandler) GetProductMapping(c *gin.Context) {
 
 // ImportUpstreamProductRequest 导入上游商品请求
 type ImportUpstreamProductRequest struct {
+	ImportBatchID      string `json:"import_batch_id" binding:"omitempty,uuid4"`
 	ConnectionID       uint   `json:"connection_id" binding:"required"`
 	UpstreamProductID  uint   `json:"upstream_product_id" binding:"required"`
 	CategoryID         uint   `json:"category_id"`
@@ -135,7 +153,14 @@ type ImportUpstreamProductRequest struct {
 	AutoCreateCategory bool   `json:"auto_create_category"`
 }
 
-// ImportUpstreamProduct 导入上游商品
+func importBatchID(value string) string {
+	if value == "" {
+		return uuid.NewString()
+	}
+	return strings.ToLower(value)
+}
+
+// ImportUpstreamProduct 导入上游商品。
 func (h *AdminHandler) ImportUpstreamProduct(c *gin.Context) {
 	var req ImportUpstreamProductRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -143,12 +168,14 @@ func (h *AdminHandler) ImportUpstreamProduct(c *gin.Context) {
 		return
 	}
 
+	batchID := importBatchID(req.ImportBatchID)
 	mapping, err := h.service.ImportUpstreamProductWithAutoCategory(
 		req.ConnectionID,
 		req.UpstreamProductID,
 		req.CategoryID,
 		req.Slug,
 		req.AutoCreateCategory,
+		batchID,
 	)
 	if err != nil {
 		if errors.Is(err, categoryapp.ErrParentInvalid) {
@@ -187,11 +214,15 @@ func (h *AdminHandler) ImportUpstreamProduct(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, mapping)
+	response.Success(c, struct {
+		*mappingdomain.Mapping
+		ImportBatchID string `json:"import_batch_id"`
+	}{mapping, batchID})
 }
 
 // BatchImportUpstreamProductRequest 批量导入上游商品请求
 type BatchImportUpstreamProductRequest struct {
+	ImportBatchID      string `json:"import_batch_id" binding:"omitempty,uuid4"`
 	ConnectionID       uint   `json:"connection_id" binding:"required"`
 	UpstreamProductIDs []uint `json:"upstream_product_ids" binding:"required,min=1"`
 	CategoryID         uint   `json:"category_id"`
@@ -200,6 +231,8 @@ type BatchImportUpstreamProductRequest struct {
 
 // BatchImportUpstreamProductResult 单个商品导入结果
 type BatchImportUpstreamProductResult struct {
+	AlreadyExists     bool   `json:"already_exists,omitempty"`
+	LocalProductID    uint   `json:"local_product_id,omitempty"`
 	UpstreamProductID uint   `json:"upstream_product_id"`
 	Success           bool   `json:"success"`
 	Error             string `json:"error,omitempty"`
@@ -213,11 +246,13 @@ func (h *AdminHandler) BatchImportUpstreamProducts(c *gin.Context) {
 		return
 	}
 
+	batchID := importBatchID(req.ImportBatchID)
 	outcomes, err := h.service.BatchImportUpstreamProducts(
 		req.ConnectionID,
 		req.UpstreamProductIDs,
 		req.CategoryID,
 		req.AutoCreateCategory,
+		batchID,
 	)
 	if err != nil {
 		if errors.Is(err, siteconnectioncontract.ErrInvalid) {
@@ -241,21 +276,24 @@ func (h *AdminHandler) BatchImportUpstreamProducts(c *gin.Context) {
 	for i, o := range outcomes {
 		item := BatchImportUpstreamProductResult{UpstreamProductID: o.UpstreamProductID}
 		if o.Err != nil {
+			item.AlreadyExists = errors.Is(o.Err, mappingcontract.ErrMappingAlreadyExists)
 			item.Error = o.Err.Error()
 			if errors.Is(o.Err, categoryapp.ErrParentInvalid) {
 				item.Error = i18n.T(i18n.ResolveLocale(c), "error.category_parent_invalid")
 			}
 		} else {
 			item.Success = true
+			item.LocalProductID = o.Mapping.LocalProductID
 			successCount++
 		}
 		results[i] = item
 	}
 
 	response.Success(c, gin.H{
-		"results":       results,
-		"total":         len(req.UpstreamProductIDs),
-		"success_count": successCount,
+		"import_batch_id": batchID,
+		"results":         results,
+		"total":           len(req.UpstreamProductIDs),
+		"success_count":   successCount,
 	})
 }
 
@@ -490,10 +528,11 @@ func (h *AdminHandler) ListUpstreamCategoryCounts(c *gin.Context) {
 
 // BatchImportByCategoryRequest 按分类批量导入请求
 type BatchImportByCategoryRequest struct {
-	ConnectionID       uint `json:"connection_id" binding:"required"`
-	UpstreamCategoryID uint `json:"upstream_category_id"` // 0 表示上游「未分类」商品
-	AutoCreateCategory bool `json:"auto_create_category"`
-	LocalCategoryID    uint `json:"local_category_id"`
+	ImportBatchID      string `json:"import_batch_id" binding:"omitempty,uuid4"`
+	ConnectionID       uint   `json:"connection_id" binding:"required"`
+	UpstreamCategoryID uint   `json:"upstream_category_id"` // 0 表示上游「未分类」商品
+	AutoCreateCategory bool   `json:"auto_create_category"`
+	LocalCategoryID    uint   `json:"local_category_id"`
 }
 
 // BatchImportByCategory 按上游分类批量导入
@@ -509,6 +548,7 @@ func (h *AdminHandler) BatchImportByCategory(c *gin.Context) {
 		req.UpstreamCategoryID,
 		req.AutoCreateCategory,
 		req.LocalCategoryID,
+		importBatchID(req.ImportBatchID),
 	)
 	if err != nil {
 		if errors.Is(err, categoryapp.ErrParentInvalid) {

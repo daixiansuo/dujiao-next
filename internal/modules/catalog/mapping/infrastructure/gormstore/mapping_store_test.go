@@ -124,6 +124,21 @@ func TestMappingStoreListFiltersAndPaginates(t *testing.T) {
 		t.Fatalf("list by search: rows=%d total=%d err=%v, want the recharge card mapping", len(rows), total, err)
 	}
 
+	const batch = "ec173b00-aa5d-47b6-a5d1-2e46e3b0fd75"
+	if err := db.Table("products").Where("id IN ?", []uint{rechargeCard.ID, plainProduct.ID}).Update("import_batch_id", batch).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err = store.List(mappingcontract.ListFilter{ProductID: plainProduct.ID, ImportBatchID: batch, CategoryID: 1})
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != inactive.ID {
+		t.Fatalf("combined mapping filters: rows=%v total=%d error=%v", rows, total, err)
+	}
+	for _, productID := range []uint{otherSite.ID, inactive.UpstreamProductID} {
+		rows, total, err := store.List(mappingcontract.ListFilter{ProductID: productID, ImportBatchID: batch})
+		if err != nil || total != 0 || len(rows) != 0 {
+			t.Fatalf("unexpected match for local product ID %d: rows=%v total=%d error=%v", productID, rows, total, err)
+		}
+	}
+
 	rows, total, err = store.List(mappingcontract.ListFilter{Page: 1, PageSize: 2})
 	if err != nil || total != 3 || len(rows) != 2 {
 		t.Fatalf("list page 1: rows=%d total=%d err=%v, want 2 rows of 3", len(rows), total, err)

@@ -23,6 +23,7 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 	"github.com/dujiao-next/internal/upstream"
 
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
 
@@ -47,12 +48,12 @@ func (s *Service) pickImportSlug(upstreamSlug string, connectionID, upstreamProd
 
 // ImportUpstreamProduct 从上游导入商品（克隆为本地商品 + 建立映射）
 func (s *Service) ImportUpstreamProduct(connectionID uint, upstreamProductID uint, categoryID uint, slug string) (*mappingdomain.Mapping, error) {
-	return s.importUpstreamProduct(connectionID, upstreamProductID, categoryID, slug, false, nil)
+	return s.importUpstreamProduct(connectionID, upstreamProductID, categoryID, slug, false, nil, uuid.NewString())
 }
 
 // ImportUpstreamProductWithAutoCategory 从上游导入商品，并按上游分类自动创建/匹配本地分类。
-func (s *Service) ImportUpstreamProductWithAutoCategory(connectionID uint, upstreamProductID uint, categoryID uint, slug string, autoCreateCategory bool) (*mappingdomain.Mapping, error) {
-	return s.importUpstreamProduct(connectionID, upstreamProductID, categoryID, slug, autoCreateCategory, nil)
+func (s *Service) ImportUpstreamProductWithAutoCategory(connectionID uint, upstreamProductID uint, categoryID uint, slug string, autoCreateCategory bool, batchID string) (*mappingdomain.Mapping, error) {
+	return s.importUpstreamProduct(connectionID, upstreamProductID, categoryID, slug, autoCreateCategory, nil, batchID)
 }
 
 // ensureNoMapping 导入前确认该上游商品还没有映射。
@@ -69,7 +70,7 @@ func (s *Service) ensureNoMapping(connectionID, upstreamProductID uint) error {
 
 // importUpstreamProduct 内部导入实现（按 ID 拉取上游商品）。catMap 可由批量入口预先注入
 // 以避免 N+1 的上游 ListCategories 调用；为 nil 时在需要时单次拉取。
-func (s *Service) importUpstreamProduct(connectionID uint, upstreamProductID uint, categoryID uint, slug string, autoCreateCategory bool, catMap map[uint]upstream.UpstreamCategory) (*mappingdomain.Mapping, error) {
+func (s *Service) importUpstreamProduct(connectionID uint, upstreamProductID uint, categoryID uint, slug string, autoCreateCategory bool, catMap map[uint]upstream.UpstreamCategory, batchID string) (*mappingdomain.Mapping, error) {
 	// 检查是否已存在映射
 	if err := s.ensureNoMapping(connectionID, upstreamProductID); err != nil {
 		return nil, err
@@ -115,14 +116,14 @@ func (s *Service) importUpstreamProduct(connectionID uint, upstreamProductID uin
 		return nil, mappingcontract.ErrUpstreamProductNotFound
 	}
 
-	return s.importUpstreamProductData(connectionID, conn, adapter, upProduct, categoryID, slug, autoCreateCategory, catMap)
+	return s.importUpstreamProductData(connectionID, conn, adapter, upProduct, categoryID, slug, autoCreateCategory, catMap, batchID)
 }
 
 // importUpstreamProductData 用已经拿到的上游商品数据完成导入。
 // 按分类批量导入时商品列表里已经是完整商品（含 SKU、内容、图片），走这里可以省掉
 // 每个商品一次 GetProduct —— 上游默认 60 次/分钟，逐商品请求会让大批量导入半路被限流。
 // 调用方负责确认映射尚不存在，且传入的商品必须处于上架状态。
-func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnectiondomain.Connection, adapter upstream.Adapter, upProduct *upstream.UpstreamProduct, categoryID uint, slug string, autoCreateCategory bool, catMap map[uint]upstream.UpstreamCategory) (*mappingdomain.Mapping, error) {
+func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnectiondomain.Connection, adapter upstream.Adapter, upProduct *upstream.UpstreamProduct, categoryID uint, slug string, autoCreateCategory bool, catMap map[uint]upstream.UpstreamCategory, batchID string) (*mappingdomain.Mapping, error) {
 	if !supportedPriceMarkupMode(conn) {
 		return nil, siteconnectioncontract.ErrInvalid
 	}
@@ -214,6 +215,7 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 
 	// 创建本地商品
 	product := productdomain.Product{
+		ImportBatchID:        &batchID,
 		CategoryID:           categoryID,
 		Slug:                 slug,
 		SeoMetaJSON:          upProduct.SeoMeta,
@@ -239,6 +241,9 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 
 	// 使用事务一次性创建本地商品、SKU、映射与 SKU 映射，避免留下半成功数据。
 	if err := s.transactions.WithinTransaction(func(repos mappingcontract.ImportRepositories) error {
+		if err := repos.Mappings.CheckImportAvailable(connectionID, upProduct.ID); err != nil {
+			return err
+		}
 		if err := repos.Products.Create(&product); err != nil {
 			return fmt.Errorf("create local product: %w", err)
 		}
@@ -301,7 +306,12 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 		}
 
 		now := time.Now()
+		upstreamStatus := mappingdomain.UpstreamStatusActive
+		if !upProduct.IsActive {
+			upstreamStatus = mappingdomain.UpstreamStatusInactive
+		}
 		mapping = &mappingdomain.Mapping{
+			UpstreamStatus:          upstreamStatus,
 			ConnectionID:            connectionID,
 			LocalProductID:          product.ID,
 			UpstreamProductID:       upProduct.ID,
