@@ -3,12 +3,17 @@ package procurement_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
+	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
+	procurementgormstore "github.com/dujiao-next/internal/modules/procurement/infrastructure/gormstore"
 
 	"github.com/dujiao-next/internal/constants"
 	procurementcontract "github.com/dujiao-next/internal/modules/procurement/contract"
@@ -434,5 +439,56 @@ func TestProcurement_GetByID_WithoutUpstreamRefundOmitsRefundFields(t *testing.T
 	}
 	if _, ok := decoded["upstream_order_id"]; ok {
 		t.Fatalf("expected upstream_order_id to be omitted from procurement payload, payload=%s", string(payload))
+	}
+}
+
+func TestAdminOrdersFindAndDisplayUpstreamNumbersAcrossSplitOrders(t *testing.T) {
+	db := setupProcurementTestDB(t)
+	orderRepo := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	procRepo := procurementgormstore.New(db)
+	root := createProcTestOrder(t, db, "ROOT", "paid", constants.FulfillmentTypeUpstream)
+	other := createProcTestOrder(t, db, "OTHER", "paid", constants.FulfillmentTypeUpstream)
+	for i, number := range []string{"UP-A", "UP-B", "UP-A", "", "REMOVED-PO", "REMOVED-CHILD", "UP-A"} {
+		linked := root
+		switch i {
+		case 6:
+			linked = other
+		case 1, 2, 3, 4, 5:
+			linked = createProcTestOrder(t, db, fmt.Sprintf("CHILD-%d", i), "paid", constants.FulfillmentTypeUpstream)
+			if err := db.Model(linked).Update("parent_id", root.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		proc := createTestProcurementOrder(t, db, 1, linked.ID, linked.OrderNo, constants.ProcurementStatusAccepted)
+		if err := db.Model(proc).Update("upstream_order_no", number).Error; err != nil {
+			t.Fatal(err)
+		}
+		if i == 4 {
+			if err := db.Model(proc).Update("deleted_at", time.Now()).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 5 {
+			if err := db.Model(linked).Update("deleted_at", time.Now()).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	numbers, err := procRepo.UpstreamOrderNumbers([]uint{root.ID})
+	if err != nil || len(numbers) != 1 || !slices.Equal(numbers[root.ID], []string{"UP-A", "UP-B"}) {
+		t.Fatalf("numbers for one page: %v, %v", numbers, err)
+	}
+	for _, tc := range []struct {
+		number string
+		total  int64
+		wantID uint
+	}{
+		{"UP-B", 1, root.ID}, {"UP-A", 2, 0},
+		{"UP", 0, 0}, {"REMOVED-PO", 0, 0}, {"REMOVED-CHILD", 0, 0},
+	} {
+		rows, total, err := orderRepo.ListAdmin(ordercontract.ListFilter{UpstreamOrderNo: tc.number, Page: 1, PageSize: 1})
+		if err != nil || total != tc.total || len(rows) != min(1, int(tc.total)) || (tc.wantID != 0 && rows[0].ID != tc.wantID) {
+			t.Fatalf("filter %q: rows=%v total=%d error=%v", tc.number, rows, total, err)
+		}
 	}
 }

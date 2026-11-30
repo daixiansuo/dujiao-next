@@ -31,18 +31,19 @@ var (
 
 // OrderListFilter 管理端订单列表过滤。
 type OrderListFilter struct {
-	Page           int
-	PageSize       int
-	UserID         uint
-	UserKeyword    string
-	Status         string
-	OrderNo        string
-	GuestEmail     string
-	ProductKeyword string
-	CreatedFrom    *time.Time
-	CreatedTo      *time.Time
-	SortBy         string
-	SortOrder      string
+	Page            int
+	PageSize        int
+	UserID          uint
+	UserKeyword     string
+	Status          string
+	OrderNo         string
+	UpstreamOrderNo string
+	GuestEmail      string
+	ProductKeyword  string
+	CreatedFrom     *time.Time
+	CreatedTo       *time.Time
+	SortBy          string
+	SortOrder       string
 }
 
 // OrderQuery 管理端订单查询与状态更新端口。
@@ -84,8 +85,14 @@ type AccountingPolicy interface {
 	RefundReversesCost() bool
 }
 
+// UpstreamOrderDirectory reads procurement numbers for a page of root orders.
+type UpstreamOrderDirectory interface {
+	UpstreamOrderNumbers(rootOrderIDs []uint) (map[uint][]string, error)
+}
+
 // AdminHandler 处理后台订单 HTTP。
 type AdminHandler struct {
+	upstream   UpstreamOrderDirectory
 	orders     OrderQuery
 	users      UserDirectory
 	coupons    CouponLookup
@@ -103,11 +110,13 @@ func NewAdminHandler(
 	payments PaymentDirectory,
 	channels PaymentChannelDirectory,
 	accounting AccountingPolicy,
+	upstream UpstreamOrderDirectory,
 ) *AdminHandler {
-	if orders == nil || users == nil || coupons == nil || promotions == nil || payments == nil || channels == nil || accounting == nil {
+	if upstream == nil || orders == nil || users == nil || coupons == nil || promotions == nil || payments == nil || channels == nil || accounting == nil {
 		panic("order admin handler: required dependency is nil")
 	}
 	return &AdminHandler{
+		upstream:   upstream,
 		orders:     orders,
 		users:      users,
 		coupons:    coupons,
@@ -120,6 +129,7 @@ func NewAdminHandler(
 
 // AdminOrderListItem 管理端订单列表返回
 type AdminOrderListItem struct {
+	UpstreamOrderNos []string `json:"upstream_order_nos,omitempty"`
 	orderdomain.Order
 	UserEmail       string `json:"user_email,omitempty"`
 	UserDisplayName string `json:"user_display_name,omitempty"`
@@ -167,18 +177,19 @@ func (h *AdminHandler) AdminListOrders(c *gin.Context) {
 	sortOrder := strings.TrimSpace(c.Query("sort_order"))
 
 	orders, total, err := h.orders.ListOrdersForAdmin(OrderListFilter{
-		Page:           page,
-		PageSize:       pageSize,
-		UserID:         userID,
-		UserKeyword:    userKeyword,
-		Status:         status,
-		OrderNo:        orderNo,
-		GuestEmail:     guestEmail,
-		ProductKeyword: productKeyword,
-		CreatedFrom:    createdFrom,
-		CreatedTo:      createdTo,
-		SortBy:         sortBy,
-		SortOrder:      sortOrder,
+		Page:            page,
+		PageSize:        pageSize,
+		UserID:          userID,
+		UserKeyword:     userKeyword,
+		Status:          status,
+		OrderNo:         orderNo,
+		UpstreamOrderNo: strings.TrimSpace(c.Query("upstream_order_no")),
+		GuestEmail:      guestEmail,
+		ProductKeyword:  productKeyword,
+		CreatedFrom:     createdFrom,
+		CreatedTo:       createdTo,
+		SortBy:          sortBy,
+		SortOrder:       sortOrder,
 	})
 	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.order_fetch_failed", err)
@@ -186,6 +197,15 @@ func (h *AdminHandler) AdminListOrders(c *gin.Context) {
 	}
 
 	pagination := response.BuildPagination(page, pageSize, total)
+	rootIDs := make([]uint, 0, len(orders))
+	for _, o := range orders {
+		rootIDs = append(rootIDs, o.ID)
+	}
+	upstreamNos, err := h.upstream.UpstreamOrderNumbers(rootIDs)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.order_fetch_failed", err)
+		return
+	}
 	userMap := map[uint]userdomain.User{}
 	userIDs := make([]uint, 0, len(orders))
 	seen := map[uint]struct{}{}
@@ -218,9 +238,10 @@ func (h *AdminHandler) AdminListOrders(c *gin.Context) {
 			displayName = user.DisplayName
 		}
 		items = append(items, AdminOrderListItem{
-			Order:           order,
-			UserEmail:       email,
-			UserDisplayName: displayName,
+			UpstreamOrderNos: upstreamNos[order.ID],
+			Order:            order,
+			UserEmail:        email,
+			UserDisplayName:  displayName,
 		})
 	}
 

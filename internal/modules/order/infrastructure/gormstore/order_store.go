@@ -454,6 +454,11 @@ func (r *Store) ListAdmin(filter ordercontract.ListFilter) ([]orderdomain.Order,
 	if filter.Status != "" {
 		query = query.Where("status = ?", filter.Status)
 	}
+	if filter.UpstreamOrderNo != "" {
+		query = query.Where(`orders.id IN (SELECT COALESCE(linked.parent_id, linked.id)
+    FROM procurement_orders po JOIN orders linked ON linked.id = po.local_order_id
+    WHERE po.upstream_order_no = ? AND po.deleted_at IS NULL AND linked.deleted_at IS NULL)`, filter.UpstreamOrderNo)
+	}
 	if filter.OrderNo != "" {
 		query = query.Where("order_no = ?", filter.OrderNo)
 	}

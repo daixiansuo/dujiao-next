@@ -36,6 +36,32 @@ func (s *Store) GetByID(id uint) (*procurementdomain.Order, error) {
 	return &order, nil
 }
 
+// UpstreamOrderNumbers returns each distinct upstream number once per root order.
+func (s *Store) UpstreamOrderNumbers(rootOrderIDs []uint) (map[uint][]string, error) {
+	numbers := make(map[uint][]string, len(rootOrderIDs))
+	if len(rootOrderIDs) == 0 {
+		return numbers, nil
+	}
+	var rows []struct {
+		RootID          uint
+		UpstreamOrderNo string
+	}
+	err := s.db.Table("procurement_orders AS po").
+		Joins("JOIN orders linked ON linked.id = po.local_order_id").
+		Where("(linked.id IN ? OR linked.parent_id IN ?) AND linked.deleted_at IS NULL", rootOrderIDs, rootOrderIDs).
+		Where("po.deleted_at IS NULL AND po.upstream_order_no <> ''").
+		Select("COALESCE(linked.parent_id, linked.id) AS root_id, po.upstream_order_no").
+		Group("COALESCE(linked.parent_id, linked.id), po.upstream_order_no").
+		Order("MIN(po.id)").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		numbers[row.RootID] = append(numbers[row.RootID], row.UpstreamOrderNo)
+	}
+	return numbers, nil
+}
+
 func (s *Store) GetByLocalOrderID(localOrderID uint) (*procurementdomain.Order, error) {
 	return s.first("local_order_id = ?", localOrderID)
 }

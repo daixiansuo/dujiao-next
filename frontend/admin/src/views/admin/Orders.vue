@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from 'vue'
-import { useDebounceFn } from '@vueuse/core'
+import { useTimeoutFn } from '@vueuse/core'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
@@ -36,6 +36,7 @@ const pagination = ref({
 })
 const filters = reactive({
   orderNo: '',
+  upstreamOrderNo: '',
   guestEmail: '',
   createdFrom: '',
   createdTo: '',
@@ -90,7 +91,9 @@ const toQueryText = (value: unknown) => {
   return String(value).trim()
 }
 
+let orderRequest = 0
 const fetchOrders = async (page = 1, options: ListFetchOptions = {}) => {
+  const request = ++orderRequest
   if (!options.preserveRows) loading.value = true
   try {
     const response = await adminAPI.getOrders({
@@ -100,24 +103,27 @@ const fetchOrders = async (page = 1, options: ListFetchOptions = {}) => {
       user_id: filters.userId || undefined,
       user_keyword: filters.userKeyword || undefined,
       order_no: filters.orderNo || undefined,
+      upstream_order_no: filters.upstreamOrderNo.trim() || undefined,
       guest_email: filters.guestEmail || undefined,
       product_keyword: filters.productKeyword || undefined,
       created_from: toRFC3339(filters.createdFrom),
       created_to: toRFC3339(filters.createdTo),
       ...parseSortValue(normalizeFilterValue(filters.sortBy)),
     })
+    if (request !== orderRequest) return
     orders.value = response.data.data || []
     pagination.value = response.data.pagination || pagination.value
     orders.value.forEach((order) => {
       statusEdits[order.id] = order.status
     })
-  } catch (error) {
+  } catch {
+    if (request !== orderRequest) return
     if (!options.preserveRows) {
       orders.value = []
       pagination.value = { page: 1, page_size: pagination.value.page_size, total: 0, total_page: 0 }
     }
   } finally {
-    if (!options.preserveRows) loading.value = false
+    if (request === orderRequest) loading.value = false
   }
 }
 
@@ -131,9 +137,10 @@ const fetchRefundConfig = async () => {
 }
 
 const handleSearch = () => {
+  cancelSearch()
   fetchOrders(1)
 }
-const debouncedSearch = useDebounceFn(handleSearch, 300)
+const { start: debouncedSearch, stop: cancelSearch } = useTimeoutFn(handleSearch, 300, { immediate: false })
 
 const refresh = () => {
   refreshList(() => fetchOrders(pagination.value.page, { preserveRows: true }))
@@ -287,6 +294,10 @@ watch(
           <Input v-model="filters.orderNo" :placeholder="t('admin.orders.filterOrderNo')" @update:modelValue="debouncedSearch" />
         </div>
         <div class="w-full md:w-48">
+          <Input v-model="filters.upstreamOrderNo" type="search" :aria-label="t('procurement.columns.upstreamOrderNo')"
+            :placeholder="t('procurement.columns.upstreamOrderNo')" @update:modelValue="debouncedSearch" @keydown.enter="handleSearch" />
+        </div>
+        <div class="w-full md:w-56">
           <Input v-model="filters.guestEmail" :placeholder="t('admin.orders.filterGuestEmail')" @update:modelValue="debouncedSearch" />
         </div>
         <div class="w-full md:w-48">
@@ -356,6 +367,7 @@ watch(
           <TableRow>
             <TableHead class="px-4 py-3">{{ t('admin.orders.table.id') }}</TableHead>
             <TableHead class="px-4 py-3 min-w-[140px]">{{ t('admin.orders.table.orderNo') }}</TableHead>
+            <TableHead class="px-4 py-3 min-w-[140px]">{{ t('procurement.columns.upstreamOrderNo') }}</TableHead>
             <TableHead class="px-4 py-3 min-w-[140px]">{{ t('admin.orders.table.items') }}</TableHead>
             <TableHead class="px-4 py-3 min-w-[140px]">{{ t('admin.orders.table.user') }}</TableHead>
             <TableHead class="px-4 py-3 hidden xl:table-cell">{{ t('admin.orders.table.ip') }}</TableHead>
@@ -368,12 +380,12 @@ watch(
         </TableHeader>
         <TableBody class="divide-y divide-border">
           <TableRow v-if="loading">
-            <TableCell :colspan="10" class="p-0">
-              <TableSkeleton :columns="10" :rows="5" />
+            <TableCell :colspan="11" class="p-0">
+              <TableSkeleton :columns="11" :rows="5" />
             </TableCell>
           </TableRow>
           <TableRow v-else-if="orders.length === 0">
-            <TableCell colspan="10" class="px-4 py-8 text-center text-muted-foreground">{{ t('admin.orders.empty') }}</TableCell>
+            <TableCell colspan="11" class="px-4 py-8 text-center text-muted-foreground">{{ t('admin.orders.empty') }}</TableCell>
           </TableRow>
           <TableRow v-for="order in orders" :key="order.id" class="hover:bg-muted/30">
             <TableCell class="px-4 py-3">
@@ -386,6 +398,16 @@ watch(
                   <Copy class="h-3 w-3" />
                 </button>
               </div>
+            </TableCell>
+            <TableCell class="min-w-[140px] px-4 py-3 text-xs font-mono">
+              <div v-for="number in order.upstream_order_nos" :key="number" class="flex items-center gap-1">
+                <span class="break-all">{{ number }}</span>
+                <button type="button" class="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground"
+                  :aria-label="t('admin.common.copy') + ' ' + number" :title="t('admin.common.copy')" @click="handleCopyOrderNo(number)">
+                  <Copy class="size-3.5" />
+                </button>
+              </div>
+              <span v-if="!order.upstream_order_nos?.length" class="text-muted-foreground">—</span>
             </TableCell>
             <TableCell class="min-w-[140px] px-4 py-3">
               <div v-if="order.items && order.items.length > 0" class="space-y-1">

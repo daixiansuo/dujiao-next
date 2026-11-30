@@ -171,6 +171,7 @@ export interface AdminFulfillment {
 }
 
 export interface AdminOrder {
+  upstream_order_nos?: string[]
   id: number
   order_no: string
   parent_id?: number
