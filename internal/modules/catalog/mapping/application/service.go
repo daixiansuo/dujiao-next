@@ -87,15 +87,7 @@ func (s *Service) List(filter mappingcontract.ListFilter) ([]mappingdomain.Mappi
 
 // SetActive 启用/禁用映射
 func (s *Service) SetActive(id uint, active bool) error {
-	mapping, err := s.mappings.GetByID(id)
-	if err != nil {
-		return err
-	}
-	if mapping == nil {
-		return mappingcontract.ErrMappingNotFound
-	}
-	mapping.IsActive = active
-	return s.mappings.Update(mapping)
+	return s.mappings.SetEnabled(id, active)
 }
 
 // Delete 删除映射（不删除本地商品）

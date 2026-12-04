@@ -85,7 +85,7 @@ func createMapping(t *testing.T, store *MappingStore, connectionID, localProduct
 	// IsActive 带 default:true 标签，Create 会忽略 false 零值，停用需走 Update
 	if !isActive {
 		mapping.IsActive = false
-		if err := store.Update(mapping); err != nil {
+		if err := store.SetEnabled(mapping.ID, false); err != nil {
 			t.Fatalf("deactivate mapping failed: %v", err)
 		}
 	}

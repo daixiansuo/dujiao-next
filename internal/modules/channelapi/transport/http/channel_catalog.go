@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
@@ -46,7 +47,7 @@ func (h *Handler) GetCategories(c *gin.Context) {
 	directCounts := make(map[uint]int64, len(categories))
 	childrenByParent := make(map[uint][]uint)
 	for _, cat := range categories {
-		count, err := h.CategoryRepo.CountActiveProducts(fmt.Sprintf("%d", cat.ID))
+		count, err := h.CategoryProducts.CountActiveProducts(fmt.Sprintf("%d", cat.ID))
 		if err != nil {
 			logger.Warnw("channel_catalog_count_products", "category_id", cat.ID, "error", err)
 			count = 0
@@ -204,6 +205,9 @@ func (h *Handler) GetProducts(c *gin.Context) {
 
 	items := make([]productItem, 0, len(products))
 	for _, p := range products {
+		if p.FulfillmentType == constants.FulfillmentTypeUpstream && !p.IsActive {
+			continue
+		}
 		title := resolveLocalizedJSON(p.TitleJSON, locale, defaultLocale)
 		desc := resolveLocalizedJSON(p.DescriptionJSON, locale, defaultLocale)
 		summary := truncate(stripHTML(desc), 100)
@@ -286,6 +290,10 @@ func (h *Handler) GetProductDetail(c *gin.Context) {
 	}
 	fulfillmentTypeMap := h.applyUpstreamMappings(stockSlice)
 	*product = stockSlice[0]
+	if !product.IsActive {
+		respondChannelError(c, 404, 404, "product_not_found", "error.product_not_found", nil)
+		return
+	}
 
 	currency, err := h.SettingService.GetSiteCurrency("CNY")
 	if err != nil {
@@ -511,15 +519,13 @@ func normalizeChannelMinPurchaseQuantity(value int) int {
 // 返回 productID -> displayFulfillmentType 映射，调用方据此决定对外展示的交付类型。
 // 必须在 ApplyAutoStockCounts 之后调用。
 //
-// 降级语义（与 web 端 decorateUpstreamStock 一致）：
-//   - 没有 ProductMapping：视作有货（写无限库存），避免脏数据导致误报缺货；
-//   - 有 mapping 但所有 SKU 映射均未激活：视作缺货（库存写 0）。
+// 映射缺失或无法读取时关闭对外销售状态。
 func (h *Handler) applyUpstreamMappings(products []productdomain.Product) map[uint]string {
 	ftMap := make(map[uint]string)
 
 	var mappedIDs []uint
 	for _, p := range products {
-		if p.IsMapped && p.FulfillmentType == constants.FulfillmentTypeUpstream {
+		if p.FulfillmentType == constants.FulfillmentTypeUpstream {
 			mappedIDs = append(mappedIDs, p.ID)
 		}
 	}
@@ -527,14 +533,14 @@ func (h *Handler) applyUpstreamMappings(products []productdomain.Product) map[ui
 		return ftMap
 	}
 
+	if h.ProductMappingRepo == nil || h.SKUMappingRepo == nil {
+		stopMappedProducts(products)
+		return ftMap
+	}
 	mappings, err := h.ProductMappingRepo.ListByLocalProductIDs(mappedIDs)
 	if err != nil {
 		logger.Warnw("channel_catalog_list_product_mappings", "error", err)
-		// 整批查询失败时降级为有货：避免数据库抖动让所有商品全部缺货
-		for _, id := range mappedIDs {
-			ftMap[id] = constants.FulfillmentTypeManual
-		}
-		setProductsUnlimited(products, ftMap)
+		stopMappedProducts(products)
 		return ftMap
 	}
 
@@ -551,17 +557,10 @@ func (h *Handler) applyUpstreamMappings(products []productdomain.Product) map[ui
 		ftMap[m.LocalProductID] = ft
 	}
 
-	// 没有 mapping 记录的 mapped 商品：降级为有货
-	for _, id := range mappedIDs {
-		if _, ok := mappingByProduct[id]; !ok {
-			ftMap[id] = constants.FulfillmentTypeManual
-		}
-	}
-
 	skuMappings, err := h.SKUMappingRepo.ListByProductMappingIDs(mappingIDs)
 	if err != nil {
 		logger.Warnw("channel_catalog_list_sku_mappings", "error", err)
-		setProductsUnlimited(products, ftMap)
+		stopMappedProducts(products)
 		return ftMap
 	}
 
@@ -574,17 +573,16 @@ func (h *Handler) applyUpstreamMappings(products []productdomain.Product) map[ui
 
 	for i := range products {
 		p := &products[i]
-		displayType, ok := ftMap[p.ID]
-		if !ok {
+		if p.FulfillmentType != constants.FulfillmentTypeUpstream {
 			continue
 		}
-
 		mapping := mappingByProduct[p.ID]
-		if mapping == nil {
-			// 无 mapping：写无限库存
-			writeProductStock(p, displayType, -1)
+		if !p.IsActive || mapping == nil || !mapping.IsActive || !mappingcontract.IsUpstreamProductActive(mapping.UpstreamStatus) {
+			p.IsActive = false
+			p.SKUs = nil
 			continue
 		}
+		displayType := ftMap[p.ID]
 
 		smByLocal := make(map[uint]*mappingdomain.SKUMapping)
 		for _, sm := range skusByMapping[mapping.ID] {
@@ -592,28 +590,34 @@ func (h *Handler) applyUpstreamMappings(products []productdomain.Product) map[ui
 		}
 
 		hasUnlimited := false
-		hasActiveMapping := false
 		totalStock := 0
-
-		for j := range p.SKUs {
-			sku := &p.SKUs[j]
+		activeSKUs := make([]productdomain.ProductSKU, 0, len(p.SKUs))
+		for _, sku := range p.SKUs {
 			sm, ok := smByLocal[sku.ID]
-			if !ok || !sm.UpstreamIsActive {
-				writeSKUStock(sku, displayType, 0)
+			if !sku.IsActive || !ok || !sm.UpstreamIsActive || sm.UpstreamStock < -1 {
 				continue
 			}
-			hasActiveMapping = true
-			writeSKUStock(sku, displayType, sm.UpstreamStock)
-
-			if sm.UpstreamStock < 0 {
+			writeSKUStock(&sku, displayType, sm.UpstreamStock)
+			activeSKUs = append(activeSKUs, sku)
+			if sm.UpstreamStock == -1 {
 				hasUnlimited = true
 			} else {
 				totalStock += sm.UpstreamStock
 			}
 		}
+		p.SKUs = activeSKUs
+		if len(activeSKUs) > 0 {
+			p.PriceAmount = activeSKUs[0].PriceAmount
+			for _, sku := range activeSKUs[1:] {
+				if sku.PriceAmount.LessThan(p.PriceAmount.Decimal) {
+					p.PriceAmount = sku.PriceAmount
+				}
+			}
+		}
 
 		switch {
-		case !hasActiveMapping:
+		case len(activeSKUs) == 0:
+			p.IsActive = false
 			writeProductStock(p, displayType, 0)
 		case hasUnlimited:
 			writeProductStock(p, displayType, -1)
@@ -659,17 +663,12 @@ func writeSKUStock(sku *productdomain.ProductSKU, displayType string, stock int)
 	}
 }
 
-// setProductsUnlimited 把 ftMap 中列出的所有商品（含其 SKU）置为无限库存。用于查询失败的降级。
-func setProductsUnlimited(products []productdomain.Product, ftMap map[uint]string) {
+// stopMappedProducts 在映射查询失败时让上游商品及规格退出销售目录。
+func stopMappedProducts(products []productdomain.Product) {
 	for i := range products {
-		p := &products[i]
-		dt, ok := ftMap[p.ID]
-		if !ok {
-			continue
-		}
-		writeProductStock(p, dt, -1)
-		for j := range p.SKUs {
-			writeSKUStock(&p.SKUs[j], dt, -1)
+		if products[i].FulfillmentType == constants.FulfillmentTypeUpstream {
+			products[i].IsActive = false
+			products[i].SKUs = nil
 		}
 	}
 }

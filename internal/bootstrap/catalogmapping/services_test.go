@@ -336,8 +336,8 @@ func TestSyncProductMarksDeletedWhenUpstreamSoftDeleted(t *testing.T) {
 	if err := db.First(&product, mapping.LocalProductID).Error; err != nil {
 		t.Fatalf("reload product failed: %v", err)
 	}
-	if product.IsActive {
-		t.Fatalf("expected local product to be deactivated")
+	if !product.IsActive {
+		t.Fatalf("sync must preserve the local product switch")
 	}
 
 	var skuMapping mappingdomain.SKUMapping
@@ -387,8 +387,8 @@ func TestSyncProductMarksInactiveWhenUpstreamReturnsInactive(t *testing.T) {
 	if err := db.First(&product, mapping.LocalProductID).Error; err != nil {
 		t.Fatalf("reload product failed: %v", err)
 	}
-	if product.IsActive {
-		t.Fatalf("expected local product to be deactivated")
+	if !product.IsActive {
+		t.Fatalf("sync must preserve the local product switch")
 	}
 }
 
@@ -653,8 +653,8 @@ func TestSyncConnectionStockMarksDeletedWhenFullSyncMissing(t *testing.T) {
 	if err := db.First(&product, mapping.LocalProductID).Error; err != nil {
 		t.Fatalf("reload product failed: %v", err)
 	}
-	if product.IsActive {
-		t.Fatalf("expected local product to be deactivated")
+	if !product.IsActive {
+		t.Fatalf("sync must preserve the local product switch")
 	}
 }
 
@@ -1242,7 +1242,7 @@ func TestSyncPreservesConcurrentLocalProductEdits(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					var wantFields []string
+					wantFields := []string{"updated_at"}
 					wantForm := jsonmap.JSON{"local": "form"}
 					if schema.form != nil {
 						wantFields = append(wantFields, "manual_form_schema_json")
@@ -1299,12 +1299,8 @@ func TestSyncUnavailablePreservesConcurrentLocalProductEdits(t *testing.T) {
 				if err := svc.SyncProduct(mapping.ID); err != nil {
 					t.Fatal(err)
 				}
-				var wantFields []string
-				if active {
-					wantFields = append(wantFields, "is_active")
-				}
-				product := assertConcurrentProductEdit(t, db, mapping.LocalProductID, repo, wantFields...)
-				if product.IsActive || !product.IsMapped || product.FulfillmentType != constants.FulfillmentTypeUpstream || product.PriceAmount.String() != "10.00" || product.ManualFormSchemaJSON["local"] != "form" {
+				product := assertConcurrentProductEdit(t, db, mapping.LocalProductID, repo, "updated_at")
+				if product.IsActive != active || !product.IsMapped || product.FulfillmentType != constants.FulfillmentTypeUpstream || product.PriceAmount.String() != "10.00" || product.ManualFormSchemaJSON["local"] != "form" {
 					t.Errorf("unexpected unavailable product: %+v", product)
 				}
 				var gotMapping mappingdomain.Mapping
@@ -1326,7 +1322,7 @@ func TestSyncUnavailablePreservesConcurrentLocalProductEdits(t *testing.T) {
 				if err := db.First(&sku, skuMapping.LocalSKUID).Error; err != nil {
 					t.Fatal(err)
 				}
-				if skuMapping.UpstreamIsActive || skuMapping.UpstreamStock != 0 || skuMapping.StockSyncedAt == nil || sku.IsActive {
+				if skuMapping.UpstreamIsActive || skuMapping.UpstreamStock != 0 || skuMapping.StockSyncedAt == nil || !sku.IsActive {
 					t.Errorf("SKU not deactivated: mapping=%+v SKU=%+v", skuMapping, sku)
 				}
 			})

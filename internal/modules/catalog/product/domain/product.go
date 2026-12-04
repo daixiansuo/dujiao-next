@@ -13,6 +13,7 @@ import (
 type Product struct {
 	ImportBatchID        *string             `gorm:"type:varchar(36);index;<-:create" json:"import_batch_id,omitempty"`
 	MappingEnabled       *bool               `gorm:"-" json:"mapping_enabled,omitempty"`
+	UpstreamSaleBlocked  bool                `gorm:"-" json:"upstream_sale_blocked,omitempty"`
 	UpstreamStatus       string              `gorm:"-" json:"upstream_status,omitempty"`
 	ID                   uint                `gorm:"primarykey" json:"id"`                                                // 主键
 	CategoryID           uint                `gorm:"not null;index" json:"category_id"`                                   // 分类ID

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
@@ -47,7 +48,7 @@ func newSitemapServiceForTest(t *testing.T, reader sitemapcontract.PublishedPost
 	if err := db.AutoMigrate(
 		&categorydomain.Category{},
 		&productdomain.Product{},
-		&productdomain.ProductSKU{},
+		&productdomain.ProductSKU{}, &mappingdomain.Mapping{}, &mappingdomain.SKUMapping{},
 		&contentdomain.Post{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)

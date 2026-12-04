@@ -122,7 +122,7 @@ func (s *OrderService) buildOrderResult(input orderCreateParams) (*orderBuildRes
 		if input.IsGuest && purchaseType == constants.ProductPurchaseMember {
 			return nil, ErrProductPurchaseNotAllowed
 		}
-		sku, err := resolveProductOrderSKU(s.productSKURepo, product, item.SKUID)
+		sku, err := s.resolveProductOrderSKU(product, item.SKUID)
 		if err != nil {
 			return nil, err
 		}

@@ -896,6 +896,9 @@ watch(
               >
                 {{ product.is_active ? t('admin.products.status.active') : t('admin.products.status.inactive') }}
               </span>
+              <span v-if="product.is_active && product.upstream_sale_blocked" class="ml-1 text-xs text-amber-700 dark:text-amber-400">
+                {{ t('admin.products.status.upstreamPaused') }}
+              </span>
             </TableCell>
             <TableCell class="px-6 py-4 text-right">
               <div class="flex flex-wrap items-center justify-end gap-2">

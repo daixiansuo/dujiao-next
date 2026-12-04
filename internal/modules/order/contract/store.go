@@ -8,6 +8,7 @@ import (
 
 	affiliatecontract "github.com/dujiao-next/internal/modules/affiliate/contract"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
+	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	couponcontract "github.com/dujiao-next/internal/modules/coupon/contract"
 	fulfillmentcontract "github.com/dujiao-next/internal/modules/fulfillment/contract"
@@ -20,6 +21,7 @@ import (
 // Store 是订单应用层所需的完整持久化端口。
 // 事务通过 WithinTransaction 暴露模块端口，不向应用层泄漏 ORM 连接。
 type Store interface {
+	mappingcontract.CachedPurchaseChecker
 	Create(order *orderdomain.Order, items []orderdomain.OrderItem) error
 	GetByID(id uint) (*orderdomain.Order, error)
 	GetByIDs(ids []uint) ([]orderdomain.Order, error)
@@ -76,6 +78,7 @@ type ResellerOrderStore interface {
 // Transaction 是已打开事务的订单工作单元。
 // 每个方法只暴露相应领域端口，保证事务原子性同时隔离 GORM。
 type Transaction interface {
+	mappingcontract.CachedPurchaseChecker
 	Orders() Store
 	Products() productcontract.Repository
 	ProductSKUs() productcontract.SKURepository

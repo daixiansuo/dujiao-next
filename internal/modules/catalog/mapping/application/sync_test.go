@@ -102,7 +102,7 @@ func (r staticMappingRepo) GetByIDForUpdate(id uint) (*mappingdomain.Mapping, er
 	return r.GetByID(id)
 }
 
-func (r staticMappingRepo) Update(_ *mappingdomain.Mapping) error {
+func (r staticMappingRepo) SetEnabled(_ uint, _ bool) error {
 	return nil
 }
 
@@ -357,9 +357,8 @@ func (r *recordingMappingRepo) GetByID(_ uint) (*mappingdomain.Mapping, error) {
 	return r.mapping, nil
 }
 
-func (r *recordingMappingRepo) Update(item *mappingdomain.Mapping) error {
-	r.mapping = item
-	return nil
+func (r *recordingMappingRepo) GetByIDForUpdate(id uint) (*mappingdomain.Mapping, error) {
+	return r.GetByID(id)
 }
 
 func (r *recordingMappingRepo) UpdateSyncState(_ uint, status string, at time.Time) error {

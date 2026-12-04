@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	externalidentitydomain "github.com/dujiao-next/internal/modules/identity/externalidentity/domain"
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
@@ -44,7 +45,7 @@ func TestGetCategoriesIncludesParentIDAndVisibleParent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite failed: %v", err)
 	}
-	if err := db.AutoMigrate(&categorydomain.Category{}, &productdomain.Product{}); err != nil {
+	if err := db.AutoMigrate(&categorydomain.Category{}, &productdomain.Product{}, &productdomain.ProductSKU{}, &mappingdomain.Mapping{}, &mappingdomain.SKUMapping{}); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
 
@@ -104,7 +105,7 @@ func TestGetCategoriesIncludesParentIDAndVisibleParent(t *testing.T) {
 
 	categoryRepo := categorygormstore.NewCategoryStore(db)
 	handler := &channeltransport.Handler{Dependencies: channeltransport.Dependencies{
-		CategoryRepo: categoryRepo, CategoryService: categoryapp.NewService(categoryRepo),
+		CategoryProducts: productgormstore.NewProductStore(db), CategoryService: categoryapp.NewService(categoryRepo),
 	}}
 
 	gin.SetMode(gin.TestMode)

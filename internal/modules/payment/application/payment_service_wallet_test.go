@@ -14,6 +14,7 @@ import (
 
 	"github.com/dujiao-next/internal/constants"
 	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
+	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 	"github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/provider"
 	"github.com/dujiao-next/internal/platform/database/gormdb"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -1914,6 +1915,18 @@ func upstreamPaymentFixture(t *testing.T) (*PaymentService, *gorm.DB, *orderdoma
 	if err := db.Create(&walletdomain.Account{UserID: user.ID, Balance: money.FromDecimal(decimal.NewFromInt(500))}).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.AutoMigrate(&mappingdomain.Mapping{}, &mappingdomain.SKUMapping{}); err != nil {
+		t.Fatal(err)
+	}
+	mapping := mappingdomain.Mapping{LocalProductID: product.ID, ConnectionID: 10, UpstreamProductID: 100, IsActive: true}
+	if err := db.Create(&mapping).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&mappingdomain.SKUMapping{
+		ProductMappingID: mapping.ID, LocalSKUID: sku.ID, UpstreamSKUID: 200, UpstreamIsActive: true, UpstreamStock: 20,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
 	return svc, db, order, channel, sku
 }
 
@@ -2003,17 +2016,29 @@ func TestUpstreamPaymentRequiresCheckerAndBlocksProviderFailure(t *testing.T) {
 }
 
 func TestUpstreamPaymentRereadsProductAndSKUInsideTransaction(t *testing.T) {
-	for _, target := range []string{"product", "sku"} {
+	for _, target := range []string{"product", "sku", "mapping", "sku_mapping", "stock"} {
 		t.Run(target, func(t *testing.T) {
 			svc, db, order, _, sku := upstreamPaymentFixture(t)
 			svc.SetUpstreamPurchaseChecker(paymentPurchaseCheckerFunc(func(context.Context, []mappingcontract.PurchaseItem) error {
-				if target == "product" {
+				switch target {
+				case "product":
 					return db.Model(&productdomain.Product{}).Where("id = ?", sku.ProductID).Update("is_active", false).Error
+				case "sku":
+					return db.Model(&productdomain.ProductSKU{}).Where("id = ?", sku.ID).Update("is_active", false).Error
+				case "mapping":
+					return db.Model(&mappingdomain.Mapping{}).Where("local_product_id = ?", sku.ProductID).Update("upstream_status", "inactive").Error
+				case "sku_mapping":
+					return db.Model(&mappingdomain.SKUMapping{}).Where("local_sku_id = ?", sku.ID).Update("upstream_is_active", false).Error
+				default:
+					return db.Model(&mappingdomain.SKUMapping{}).Where("local_sku_id = ?", sku.ID).Update("upstream_stock", 0).Error
 				}
-				return db.Model(&productdomain.ProductSKU{}).Where("id = ?", sku.ID).Update("is_active", false).Error
 			}))
 			_, err := svc.CreatePayment(CreatePaymentInput{OrderID: order.ID, UseBalance: true})
-			if !errors.Is(err, mappingcontract.ErrUpstreamProductNotFound) {
+			want := mappingcontract.ErrUpstreamProductNotFound
+			if target == "stock" {
+				want = mappingcontract.ErrUpstreamStockInsufficient
+			}
+			if !errors.Is(err, want) {
 				t.Fatalf("concurrent stop payment err=%v", err)
 			}
 			assertUpstreamPaymentNotCharged(t, db, order, 0)
@@ -2074,5 +2099,77 @@ func TestPendingPaymentAvailabilityDoesNotCreatePaymentOrCharge(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("paid order queried provider again: calls=%d", calls)
+	}
+}
+
+func TestCreateUpstreamPaymentWithAvailableMappedSKU(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		useBalance bool
+		online     bool
+		balance    int64
+		wantWallet int64
+		wantOnline int64
+	}{
+		{name: "wallet", useBalance: true, balance: 500, wantWallet: 100},
+		{name: "online", online: true, balance: 500, wantOnline: 100},
+		{name: "mixed", useBalance: true, online: true, balance: 30, wantWallet: 30, wantOnline: 70},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, db, order, channel, sku := upstreamPaymentFixture(t)
+			if err := db.Model(&walletdomain.Account{}).Where("user_id = ?", order.UserID).
+				Update("balance", tc.balance).Error; err != nil {
+				t.Fatal(err)
+			}
+			svc.SetUpstreamPurchaseChecker(paymentPurchaseCheckerFunc(func(_ context.Context, items []mappingcontract.PurchaseItem) error {
+				if len(items) != 1 || items[0].ProductID != sku.ProductID || items[0].LocalSKUID != sku.ID || items[0].Quantity != 2 {
+					t.Fatalf("unexpected purchase items: %+v", items)
+				}
+				return nil
+			}))
+			gatewayCalls := 0
+			input := CreatePaymentInput{OrderID: order.ID, UseBalance: tc.useBalance}
+			if tc.online {
+				input.ChannelID = channel.ID
+				registerTestGateway(t, svc, channel.ProviderType, channel.ChannelType, emptyProviderRefProvider{
+					onCreate: func(input paymentcontract.GatewayCreateInput) {
+						gatewayCalls++
+						if !input.Amount.Decimal.Equal(decimal.NewFromInt(tc.wantOnline)) {
+							t.Fatalf("unexpected gateway amount: %s", input.Amount.String())
+						}
+					},
+				})
+			}
+			result, err := svc.CreatePayment(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.WalletPaidAmount.Decimal.Equal(decimal.NewFromInt(tc.wantWallet)) ||
+				!result.OnlinePayAmount.Decimal.Equal(decimal.NewFromInt(tc.wantOnline)) ||
+				result.OrderPaid != !tc.online {
+				t.Fatalf("unexpected payment result: %+v", result)
+			}
+			if tc.online {
+				if gatewayCalls != 1 || result.Payment == nil || result.Payment.QRCode == "" {
+					t.Fatalf("payment result=%+v gateway calls=%d", result, gatewayCalls)
+				}
+				// 并发停售发生在外部校验成功后，事务复查仍应拒绝复用旧支付凭据。
+				if err := db.Model(&mappingdomain.SKUMapping{}).Where("local_sku_id = ?", sku.ID).
+					Update("upstream_is_active", false).Error; err != nil {
+					t.Fatal(err)
+				}
+				reused, err := svc.CreatePayment(input)
+				if reused != nil || !errors.Is(err, mappingcontract.ErrUpstreamProductNotFound) || gatewayCalls != 1 {
+					t.Fatalf("stopped SKU payment reuse=%+v err=%v gateway calls=%d", reused, err, gatewayCalls)
+				}
+			}
+			var account walletdomain.Account
+			if err := db.Where("user_id = ?", order.UserID).First(&account).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !account.Balance.Decimal.Equal(decimal.NewFromInt(tc.balance - tc.wantWallet)) {
+				t.Fatalf("unexpected wallet balance: %s", account.Balance.String())
+			}
+		})
 	}
 }

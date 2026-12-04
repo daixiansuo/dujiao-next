@@ -10,6 +10,7 @@ import (
 	affiliategormstore "github.com/dujiao-next/internal/modules/affiliate/infrastructure/gormstore"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
+	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 	couponcontract "github.com/dujiao-next/internal/modules/coupon/contract"
@@ -64,6 +65,14 @@ func (tx transaction) Products() productcontract.Repository {
 
 func (tx transaction) ProductSKUs() productcontract.SKURepository {
 	return productgormstore.NewSKUStore(tx.db)
+}
+
+func (s *Store) CheckCachedUpstreamPurchasable(items []mappingcontract.PurchaseItem) error {
+	return productgormstore.NewProductStore(s.db).CheckCachedUpstreamPurchasable(items, false)
+}
+
+func (tx transaction) CheckCachedUpstreamPurchasable(items []mappingcontract.PurchaseItem) error {
+	return productgormstore.NewProductStore(tx.db).CheckCachedUpstreamPurchasable(items, true)
 }
 
 func (tx transaction) CardSecrets() cardsecretcontract.Repository {

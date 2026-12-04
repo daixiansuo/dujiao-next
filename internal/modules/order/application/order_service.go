@@ -3,7 +3,6 @@ package application
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -392,6 +391,11 @@ func (s *OrderService) previewOrder(input orderCreateParams) (*OrderPreview, err
 	if err != nil {
 		return nil, err
 	}
+	if purchases := upstreamPlanPurchases(result.Plans); len(purchases) > 0 {
+		if err := s.orderStore.CheckCachedUpstreamPurchasable(purchases); err != nil {
+			return nil, err
+		}
+	}
 	if s.resellerPricingResolver != nil {
 		if _, err := s.resellerPricingResolver.ApplyToOrderBuildResult(input.Tenant, input.UserID, result); err != nil {
 			return nil, err
@@ -557,7 +561,7 @@ func (s *OrderService) createOrder(input orderCreateParams) (*orderdomain.Order,
 		orderStore := tx.Orders()
 		productSKURepo := tx.ProductSKUs()
 		// 远端核验期间可能已被并发停售，事务内使用同一事务句柄重新确认。
-		if err := validateUpstreamPlansInTx(result.Plans, tx); err != nil {
+		if err := tx.CheckCachedUpstreamPurchasable(upstreamPlanPurchases(result.Plans)); err != nil {
 			return err
 		}
 		if s.riskControlSvc != nil && !input.SkipRiskControl {
@@ -729,6 +733,14 @@ func (s *OrderService) createOrder(input orderCreateParams) (*orderdomain.Order,
 		if errors.Is(err, ErrManualStockInsufficient) {
 			return nil, ErrManualStockInsufficient
 		}
+		for _, availabilityErr := range []error{
+			mappingcontract.ErrUpstreamCheckFailed, mappingcontract.ErrUpstreamProductNotFound,
+			mappingcontract.ErrUpstreamStockInsufficient, mappingcontract.ErrMappingNotFound, mappingcontract.ErrMappingInactive,
+		} {
+			if errors.Is(err, availabilityErr) {
+				return nil, err
+			}
+		}
 		return nil, ErrOrderCreateFailed
 	}
 
@@ -848,11 +860,11 @@ func (s *OrderService) checkUpstreamCreateItems(items []CreateOrderItem) error {
 		if product.FulfillmentType != constants.FulfillmentTypeUpstream {
 			continue
 		}
-		sku, err := resolveProductOrderSKU(s.productSKURepo, product, item.SKUID)
+		sku, err := s.resolveProductOrderSKU(product, item.SKUID)
 		if err != nil {
 			return err
 		}
-		purchases = append(purchases, mappingcontract.PurchaseItem{LocalSKUID: sku.ID, Quantity: item.Quantity})
+		purchases = append(purchases, mappingcontract.PurchaseItem{ProductID: product.ID, LocalSKUID: sku.ID, Quantity: item.Quantity})
 	}
 	if len(purchases) == 0 {
 		return nil
@@ -870,26 +882,15 @@ func (s *OrderService) checkUpstreamCreateItems(items []CreateOrderItem) error {
 	return nil
 }
 
-// validateUpstreamPlansInTx 使用事务内最新状态，防止远端核验后并发停售仍创建订单。
-func validateUpstreamPlansInTx(plans []childOrderPlan, tx ordercontract.Transaction) error {
+// upstreamPlanPurchases 汇总预览和事务复查所需的上游订单项。
+func upstreamPlanPurchases(plans []childOrderPlan) []mappingcontract.PurchaseItem {
+	var purchases []mappingcontract.PurchaseItem
 	for _, plan := range plans {
-		if plan.Item.FulfillmentType != constants.FulfillmentTypeUpstream {
-			continue
-		}
-		product, err := tx.Products().GetByID(strconv.FormatUint(uint64(plan.Item.ProductID), 10))
-		if err != nil {
-			return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
-		}
-		if product == nil || !product.IsActive || product.FulfillmentType != constants.FulfillmentTypeUpstream {
-			return mappingcontract.ErrUpstreamProductNotFound
-		}
-		sku, err := tx.ProductSKUs().GetByID(plan.Item.SKUID)
-		if err != nil {
-			return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
-		}
-		if sku == nil || !sku.IsActive || sku.ProductID != product.ID {
-			return mappingcontract.ErrUpstreamProductNotFound
+		if plan.Item.FulfillmentType == constants.FulfillmentTypeUpstream {
+			purchases = append(purchases, mappingcontract.PurchaseItem{
+				ProductID: plan.Item.ProductID, LocalSKUID: plan.Item.SKUID, Quantity: plan.Item.Quantity,
+			})
 		}
 	}
-	return nil
+	return purchases
 }

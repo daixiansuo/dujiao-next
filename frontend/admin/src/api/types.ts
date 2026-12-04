@@ -69,6 +69,7 @@ export interface AdminWholesalePrice {
 export interface AdminProduct {
   import_batch_id?: string
   mapping_enabled?: boolean
+  upstream_sale_blocked?: boolean
   upstream_status?: string
   id: number
   category_id: number

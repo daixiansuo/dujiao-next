@@ -20,6 +20,7 @@ import (
 	promotiondomain "github.com/dujiao-next/internal/modules/promotion/domain"
 
 	"github.com/dujiao-next/internal/constants"
+	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	producthttp "github.com/dujiao-next/internal/modules/catalog/product/transport/http"
 	productpresenter "github.com/dujiao-next/internal/modules/catalog/product/transport/presenter"
@@ -144,7 +145,7 @@ func TestPublicProductListUsesStorefrontOrderWithRealQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	if err := db.AutoMigrate(&categorydomain.Category{}, &productdomain.Product{}, &productdomain.ProductSKU{}); err != nil {
+	if err := db.AutoMigrate(&categorydomain.Category{}, &productdomain.Product{}, &mappingdomain.Mapping{}, &mappingdomain.SKUMapping{}, &productdomain.ProductSKU{}); err != nil {
 		t.Fatal(err)
 	}
 	parent := categorydomain.Category{Slug: "parent", NameJSON: jsonmap.JSON{"zh-CN": "parent"}, IsActive: true}

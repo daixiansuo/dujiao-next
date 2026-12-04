@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
+	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
@@ -47,28 +49,55 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 	return r.list(filter, "sort_order DESC, created_at DESC")
 }
 
-// ListForStorefront 按权重、列表展示售价、创建时间排序主站前台商品。
-func (r *ProductStore) ListForStorefront(filter productcontract.ListFilter) ([]productdomain.Product, int64, error) {
-	// 展示售价沿用首个启用规格（规格权重降序、ID 升序），无规格时回落到商品售价。
-	return r.list(filter, `products.sort_order DESC,
-		COALESCE((
-			SELECT ps.price_amount FROM product_skus ps
-			WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND ps.is_active = true
-			ORDER BY ps.sort_order DESC, ps.id ASC LIMIT 1
-		), products.price_amount) ASC,
-		products.created_at DESC, products.id DESC`)
+// activeMappedSKU 判断上游商品与规格映射可用；零库存仍是有效规格。
+func activeMappedSKU(productID, skuID string) string {
+	return `EXISTS (SELECT 1 FROM product_mappings pm
+		JOIN sku_mappings sm ON sm.product_mapping_id = pm.id
+		WHERE pm.local_product_id = ` + productID + ` AND sm.local_sku_id = ` + skuID + `
+		AND pm.deleted_at IS NULL AND pm.is_active = true AND pm.upstream_status IN ('active', '')
+		AND sm.deleted_at IS NULL AND sm.upstream_is_active = true AND sm.upstream_stock >= -1)`
 }
 
-// ListForResellerStorefront 按权重、主站基础展示售价、创建时间排序分销前台商品。
-func (r *ProductStore) ListForResellerStorefront(filter productcontract.ListFilter) ([]productdomain.Product, int64, error) {
-	// 排序使用主站首个启用规格的基础售价；分销加价和隐藏 SKU 后的展示价仍由原流程计算。
-	return r.list(filter, `products.sort_order DESC,
-		COALESCE((
-			SELECT ps.price_amount FROM product_skus ps
+func storefrontOrder() string {
+	return `products.sort_order DESC,
+		COALESCE((SELECT ps.price_amount FROM product_skus ps
 			WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND ps.is_active = true
-			ORDER BY ps.sort_order DESC, ps.id ASC LIMIT 1
-		), products.price_amount) ASC,
-		products.created_at DESC, products.id DESC`)
+			AND (products.fulfillment_type <> 'upstream' OR ` + activeMappedSKU("products.id", "ps.id") + `)
+			ORDER BY ps.sort_order DESC, ps.id ASC LIMIT 1), products.price_amount) ASC,
+		products.created_at DESC, products.id DESC`
+}
+
+// ListForStorefront 按权重、首个有效规格售价和创建时间排序。
+func (r *ProductStore) ListForStorefront(filter productcontract.ListFilter) ([]productdomain.Product, int64, error) {
+	return r.list(filter, storefrontOrder())
+}
+
+// ListForResellerStorefront 使用主站基础售价排序，分销加价仍由原流程计算。
+func (r *ProductStore) ListForResellerStorefront(filter productcontract.ListFilter) ([]productdomain.Product, int64, error) {
+	return r.list(filter, storefrontOrder())
+}
+
+// forSale 在分页、计数和详情读取之前应用同一套上架状态。
+func forSale(query *gorm.DB) *gorm.DB {
+	return query.Where("products.is_active = ?", true).
+		Where("EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)", true).
+		Where(`products.fulfillment_type <> 'upstream' OR EXISTS (SELECT 1 FROM product_skus ps
+			WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND ps.is_active = true AND `+
+			activeMappedSKU("products.id", "ps.id")+")").
+		Preload("SKUs", func(db *gorm.DB) *gorm.DB {
+			return db.Where("product_skus.deleted_at IS NULL AND product_skus.is_active = ?", true).
+				Where(`EXISTS (SELECT 1 FROM products p WHERE p.id = product_skus.product_id
+					AND (p.fulfillment_type <> 'upstream' OR ` + activeMappedSKU("p.id", "product_skus.id") + "))").
+				Order("sort_order DESC, id ASC")
+		})
+}
+
+// CountActiveProducts 为渠道分类返回与商品列表一致的在架数量。
+func (r *ProductStore) CountActiveProducts(categoryID string) (int64, error) {
+	var total int64
+	err := forSale(r.db.Model(&productdomain.Product{})).
+		Where("products.deleted_at IS NULL AND products.category_id = ?", categoryID).Count(&total).Error
+	return total, err
 }
 
 // ListImportBatches derives picker options from the same durable product membership.
@@ -126,11 +155,7 @@ func (r *ProductStore) list(filter productcontract.ListFilter, order string) ([]
 		query = query.Preload("Category", "deleted_at IS NULL")
 	}
 	if filter.OnlyActive {
-		query = query.Where("products.is_active = ?", true)
-		query = query.Where("EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)", true)
-		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL AND is_active = ?", true).Order("sort_order DESC, id ASC")
-		})
+		query = forSale(query)
 	} else {
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
 			return db.Where("deleted_at IS NULL").Order("sort_order DESC, id ASC")
@@ -267,11 +292,7 @@ func applyStockStatusFilter(query *gorm.DB, status string, lowStockThreshold int
 func (r *ProductStore) GetBySlug(slug string, onlyActive bool) (*productdomain.Product, error) {
 	query := r.db.Preload("Category", "deleted_at IS NULL").Where("products.deleted_at IS NULL AND products.slug = ?", slug)
 	if onlyActive {
-		query = query.Where("products.is_active = ?", true)
-		query = query.Where("EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)", true)
-		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL AND is_active = ?", true).Order("sort_order DESC, id ASC")
-		})
+		query = forSale(query)
 	} else {
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
 			return db.Where("deleted_at IS NULL").Order("sort_order DESC, id ASC")
@@ -328,6 +349,97 @@ func (r *ProductStore) GetAdminByID(id string) (*productdomain.Product, error) {
 		return nil, err
 	}
 	return &product, nil
+}
+
+type purchaseAvailability struct {
+	LocalSKUID       uint   `gorm:"column:local_sku_id"`
+	ProductID        uint   `gorm:"column:product_id"`
+	ProductActive    bool   `gorm:"column:product_active"`
+	SKUActive        bool   `gorm:"column:sku_active"`
+	FulfillmentType  string `gorm:"column:fulfillment_type"`
+	MappingID        uint   `gorm:"column:mapping_id"`
+	MappingEnabled   bool   `gorm:"column:mapping_enabled"`
+	UpstreamStatus   string `gorm:"column:upstream_status"`
+	ConnectionID     uint   `gorm:"column:connection_id"`
+	UpstreamSKUID    uint   `gorm:"column:upstream_sku_id"`
+	UpstreamIsActive bool   `gorm:"column:upstream_is_active"`
+	UpstreamStock    int    `gorm:"column:upstream_stock"`
+}
+
+// CheckCachedUpstreamPurchasable 使用当前数据库连接核验运营开关及映射库存。
+func (r *ProductStore) CheckCachedUpstreamPurchasable(items []mappingcontract.PurchaseItem, lock bool) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]uint, 0, len(items))
+	for _, item := range items {
+		if item.LocalSKUID == 0 || item.Quantity <= 0 {
+			return mappingcontract.ErrUpstreamCheckFailed
+		}
+		ids = append(ids, item.LocalSKUID)
+	}
+	if lock {
+		// 和同步使用同一把商品映射行锁。按 ID 顺序锁定多件商品，随后读取最新规格。
+		var lockedIDs []uint
+		err := r.db.Table("product_mappings").Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("deleted_at IS NULL").
+			Where("EXISTS (SELECT 1 FROM product_skus ps WHERE ps.id IN ? AND ps.product_id = product_mappings.local_product_id)", ids).
+			Order("id ASC").Pluck("id", &lockedIDs).Error
+		if err != nil {
+			return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
+		}
+	}
+
+	var rows []purchaseAvailability
+	err := r.db.Table("product_skus ps").
+		Select(`ps.id AS local_sku_id, p.id AS product_id, p.is_active AS product_active,
+			ps.is_active AS sku_active, p.fulfillment_type,
+			pm.id AS mapping_id, pm.is_active AS mapping_enabled, pm.upstream_status, pm.connection_id,
+			sm.upstream_sku_id, sm.upstream_is_active, sm.upstream_stock`).
+		Joins("JOIN products p ON p.id = ps.product_id AND p.deleted_at IS NULL").
+		Joins("LEFT JOIN product_mappings pm ON pm.local_product_id = p.id AND pm.deleted_at IS NULL").
+		Joins("LEFT JOIN sku_mappings sm ON sm.local_sku_id = ps.id AND sm.product_mapping_id = pm.id AND sm.deleted_at IS NULL").
+		Where("ps.deleted_at IS NULL AND ps.id IN ?", ids).Order("sm.id ASC").
+		Scan(&rows).Error
+	if err != nil {
+		return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
+	}
+	byID := make(map[uint]purchaseAvailability, len(rows))
+	for _, row := range rows {
+		if _, exists := byID[row.LocalSKUID]; !exists {
+			byID[row.LocalSKUID] = row
+		}
+	}
+
+	type upstreamSKU struct{ connectionID, skuID uint }
+	totals := make(map[upstreamSKU]int)
+	for _, item := range items {
+		row := byID[item.LocalSKUID]
+		if !row.ProductActive || !row.SKUActive || row.FulfillmentType != constants.FulfillmentTypeUpstream ||
+			(item.ProductID != 0 && item.ProductID != row.ProductID) {
+			return mappingcontract.ErrUpstreamProductNotFound
+		}
+		if row.MappingID == 0 || row.UpstreamSKUID == 0 {
+			return mappingcontract.ErrMappingNotFound
+		}
+		if !row.MappingEnabled {
+			return mappingcontract.ErrMappingInactive
+		}
+		if !mappingcontract.IsUpstreamProductActive(row.UpstreamStatus) || !row.UpstreamIsActive {
+			return mappingcontract.ErrUpstreamProductNotFound
+		}
+		if row.UpstreamStock < -1 {
+			return mappingcontract.ErrUpstreamCheckFailed
+		}
+		totals[upstreamSKU{row.ConnectionID, row.UpstreamSKUID}] += item.Quantity
+	}
+	for _, item := range items {
+		row := byID[item.LocalSKUID]
+		if row.UpstreamStock >= 0 && row.UpstreamStock < totals[upstreamSKU{row.ConnectionID, row.UpstreamSKUID}] {
+			return mappingcontract.ErrUpstreamStockInsufficient
+		}
+	}
+	return nil
 }
 
 // ListByIDs 批量获取商品

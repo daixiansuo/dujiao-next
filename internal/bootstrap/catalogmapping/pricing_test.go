@@ -14,10 +14,13 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	mappingapp "github.com/dujiao-next/internal/modules/catalog/mapping/application"
 	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 	settingsintegration "github.com/dujiao-next/internal/modules/settings/schema/integration"
 	siteconnectionapp "github.com/dujiao-next/internal/modules/siteconnection/application"
 	siteconnectioncontract "github.com/dujiao-next/internal/modules/siteconnection/contract"
@@ -350,7 +353,7 @@ func TestLegacyMarkupSyncPreservesPrices(t *testing.T) {
 			if err := db.Where("product_id = ?", mapping.LocalProductID).Find(&skus).Error; err != nil {
 				t.Fatal(err)
 			}
-			if len(skus) != 1 || skus[0].PriceAmount.String() != "10.00" || skus[0].IsActive {
+			if len(skus) != 1 || skus[0].PriceAmount.String() != "10.00" || !skus[0].IsActive {
 				t.Fatalf("legacy sync changed price or failed to sync status: %+v", skus)
 			}
 			var snapshot mappingdomain.SKUMapping
@@ -514,7 +517,7 @@ func TestCheckUpstreamPurchasableAlwaysChecksFreshAvailability(t *testing.T) {
 				t.Fatalf("check error = %v, detail calls = %d", err, calls.Load())
 			}
 			got := loadAvailabilityState(t, db, mapping.ID, skuID)
-			if got.product.IsActive || got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive || !got.mapping.IsActive {
+			if !got.product.IsActive || !got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive || !got.mapping.IsActive {
 				t.Fatalf("HTML 404 did not stop sale while preserving mapping: %+v", got)
 			}
 		})
@@ -606,7 +609,7 @@ func TestCheckUpstreamPurchasableSettingsFailureDefaultsToRemoteCheck(t *testing
 		t.Fatalf("settings failure error = %v, HTTP calls = %d", err, calls.Load())
 	}
 	got := loadAvailabilityState(t, db, mapping.ID, skuID)
-	if got.product.IsActive || got.sku.IsActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive {
+	if !got.product.IsActive || !got.sku.IsActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive {
 		t.Fatalf("404 must stop sale after settings failure: %+v", got)
 	}
 }
@@ -657,10 +660,10 @@ func TestCheckUpstreamPurchasableRefreshesSKUState(t *testing.T) {
 				t.Fatalf("check error = %v, want %v", err, test.want)
 			}
 			got := loadAvailabilityState(t, db, mapping.ID, skuID)
-			if got.sku.IsActive != test.wantSKUActive || got.stock.UpstreamIsActive != test.wantSKUActive || got.stock.UpstreamStock != test.wantStock {
+			if !got.sku.IsActive || got.stock.UpstreamIsActive != test.wantSKUActive || got.stock.UpstreamStock != test.wantStock {
 				t.Fatalf("unexpected refreshed sku state: %+v", got)
 			}
-			if got.product.IsActive != test.product.IsActive || got.mapping.LastSyncedAt == nil || got.stock.StockSyncedAt == nil {
+			if !got.product.IsActive || got.mapping.LastSyncedAt == nil || got.stock.StockSyncedAt == nil {
 				t.Fatalf("unexpected refreshed product state: %+v", got)
 			}
 		})
@@ -751,7 +754,7 @@ func TestReportUpstreamUnavailableLimitsScopeAndPreservesMapping(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := loadAvailabilityState(t, db, mapping.ID, skuID)
-			if got.product.IsActive != test.productActive || got.sku.IsActive != test.skuActive || got.stock.UpstreamIsActive != test.skuActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != test.status || !got.mapping.IsActive {
+			if !got.product.IsActive || !got.sku.IsActive || got.stock.UpstreamIsActive != test.skuActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != test.status || !got.mapping.IsActive {
 				t.Fatalf("unexpected rejection state: %+v", got)
 			}
 			other := loadAvailabilityState(t, db, mapping.ID, sibling.ID)
@@ -759,7 +762,7 @@ func TestReportUpstreamUnavailableLimitsScopeAndPreservesMapping(t *testing.T) {
 			if test.productActive {
 				wantSiblingStock = 30
 			}
-			if other.sku.IsActive != test.productActive || other.stock.UpstreamIsActive != test.productActive || other.stock.UpstreamStock != wantSiblingStock {
+			if !other.sku.IsActive || other.stock.UpstreamIsActive != test.productActive || other.stock.UpstreamStock != wantSiblingStock {
 				t.Fatalf("rejection scope changed sibling sku incorrectly: %+v", other)
 			}
 		})
@@ -771,9 +774,9 @@ func TestReportUpstreamUnavailableRollsBackAllWrites(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			svc, db, mapping, skuID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) { t.Error("report must not request upstream") })
 			failure := errors.New("injected dependent availability write failure")
-			failureTable := "product_skus"
+			failureTable := "sku_mappings"
 			if code == "sku_out_of_stock" {
-				failureTable = "sku_mappings"
+				failureTable = "products"
 			}
 			if err := db.Callback().Update().Before("gorm:update").Register("test:reject_availability_commit", func(tx *gorm.DB) {
 				if tx.Statement.Table == failureTable {
@@ -825,7 +828,7 @@ func TestAvailabilityOldResponseCannotOverwriteNewPurchaseRejection(t *testing.T
 		t.Fatal("purchase check did not finish")
 	}
 	got := loadAvailabilityState(t, db, mapping.ID, skuID)
-	if got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 {
+	if !got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 {
 		t.Fatalf("old response overwrote newer rejection: %+v", got)
 	}
 }
@@ -890,7 +893,7 @@ func TestSyncConnectionStockRechecksCompleteListMissingProduct(t *testing.T) {
 				t.Fatalf("sync error = %v, detail calls = %d", err, detailCalls.Load())
 			}
 			got := loadAvailabilityState(t, db, mapping.ID, skuID)
-			if got.mapping.UpstreamStatus != test.wantStatus || !got.mapping.IsActive || got.product.IsActive != test.wantActive || got.sku.IsActive != test.wantActive || got.stock.UpstreamIsActive != test.wantActive {
+			if got.mapping.UpstreamStatus != test.wantStatus || !got.mapping.IsActive || !got.product.IsActive || !got.sku.IsActive || got.stock.UpstreamIsActive != test.wantActive {
 				t.Fatalf("unexpected complete-list detail result: %+v", got)
 			}
 			if test.wantActive && !test.wantError && got.stock.UpstreamStock != 12 {
@@ -957,7 +960,7 @@ func TestSyncConnectionStockSupportsLegacyPaginationEcho(t *testing.T) {
 					t.Fatalf("wrong explicit page must fail and preserve state: err=%v detail_calls=%d state=%+v", err, detailCalls.Load(), got)
 				}
 			} else {
-				if err != nil || detailCalls.Load() != 1 || got.product.IsActive || got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive {
+				if err != nil || detailCalls.Load() != 1 || !got.product.IsActive || !got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive {
 					t.Fatalf("legacy complete list must check detail and stop sale: err=%v detail_calls=%d state=%+v", err, detailCalls.Load(), got)
 				}
 			}
@@ -1004,7 +1007,7 @@ func TestSyncOldSnapshotCannotOverwriteNewPurchaseRejection(t *testing.T) {
 				t.Fatal("sync did not finish")
 			}
 			got := loadAvailabilityState(t, db, mapping.ID, skuID)
-			if got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 {
+			if !got.sku.IsActive || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 {
 				t.Fatalf("old sync snapshot overwrote newer rejection: %+v", got)
 			}
 		})
@@ -1112,5 +1115,84 @@ func TestUpstreamFullScansUseConfiguredPageSize(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestScheduledSyncRestoresSaleForOnlyRecoveredOperatorEnabledSKUs(t *testing.T) {
+	var recovered atomic.Bool
+	svc, db, mapping, localSKUID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/upstream/products":
+			items := []upstream.UpstreamProduct{}
+			if recovered.Load() {
+				p := availabilityProduct(36)
+				p.SKUs = append(p.SKUs, upstream.UpstreamSKU{ID: 202, IsActive: true, PriceAmount: "5.00", StockQuantity: 12})
+				items = append(items, p)
+			}
+			listProductsHandler(items, true)(w, r)
+		case "/api/v1/upstream/products/101":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	if err := db.AutoMigrate(&cardsecretdomain.Secret{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		code  string
+		upID  uint
+		local bool
+	}{
+		{code: "manual-off", upID: 202},
+		{code: "still-missing", upID: 203, local: true},
+	} {
+		sku := productdomain.ProductSKU{ProductID: mapping.LocalProductID, SKUCode: spec.code, IsActive: true}
+		if err := db.Create(&sku).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !spec.local {
+			if err := db.Model(&sku).Update("is_active", false).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		sm := mappingdomain.SKUMapping{ProductMappingID: mapping.ID, LocalSKUID: sku.ID, UpstreamSKUID: spec.upID, UpstreamIsActive: true, UpstreamStock: 8}
+		if err := db.Create(&sm).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := productgormstore.NewProductStore(db)
+	sync := func() availabilityState {
+		t.Helper()
+		before := loadAvailabilityState(t, db, mapping.ID, localSKUID)
+		if err := svc.SyncConnectionStock(mapping.ConnectionID, []mappingdomain.Mapping{before.mapping}, 50, 10); err != nil {
+			t.Fatal(err)
+		}
+		return loadAvailabilityState(t, db, mapping.ID, localSKUID)
+	}
+	initial := loadAvailabilityState(t, db, mapping.ID, localSKUID)
+	stopped := sync()
+	if !stopped.product.IsActive || !stopped.sku.IsActive || stopped.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive {
+		t.Fatalf("expected upstream stop that preserves local switches: %+v", stopped)
+	}
+	if _, total, err := store.List(productcontract.ListFilter{OnlyActive: true}); err != nil || total != 0 {
+		t.Fatalf("stopped catalog total = %d, err = %v", total, err)
+	}
+	purchase := []mappingcontract.PurchaseItem{{ProductID: mapping.LocalProductID, LocalSKUID: localSKUID, Quantity: 36}}
+	if err := store.CheckCachedUpstreamPurchasable(purchase, false); !errors.Is(err, mappingcontract.ErrUpstreamProductNotFound) {
+		t.Fatalf("stopped purchase = %v", err)
+	}
+	if !stopped.product.UpdatedAt.After(initial.product.UpdatedAt) {
+		t.Fatal("stop did not advance the downstream change cursor")
+	}
+
+	recovered.Store(true)
+	resumed := sync()
+	got, total, err := store.List(productcontract.ListFilter{OnlyActive: true, UpdatedAfter: &stopped.product.UpdatedAt})
+	if err != nil || total != 1 || len(got) != 1 || len(got[0].SKUs) != 1 || got[0].SKUs[0].ID != localSKUID || resumed.stock.UpstreamStock != 36 {
+		t.Fatalf("expected only the recovered and enabled specification, total=%d products=%+v err=%v", total, got, err)
+	}
+	if err := store.CheckCachedUpstreamPurchasable(purchase, false); err != nil {
+		t.Fatalf("resumed purchase = %v", err)
 	}
 }

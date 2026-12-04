@@ -150,7 +150,7 @@ type CategoryService interface {
 	ListActive() ([]categorydomain.Category, error)
 }
 
-type CategoryRepository interface {
+type CategoryProductCounter interface {
 	CountActiveProducts(categoryID string) (int64, error)
 }
 
@@ -217,7 +217,7 @@ type PaymentStoresitory interface {
 
 type Dependencies struct {
 	CategoryService    CategoryService
-	CategoryRepo       CategoryRepository
+	CategoryProducts   CategoryProductCounter
 	ProductService     ProductService
 	ProductRepo        ProductRepository
 	ProductMappingRepo ProductMappingRepository
@@ -235,7 +235,7 @@ type Handler struct {
 }
 
 func New(dependencies Dependencies) *Handler {
-	if dependencies.CategoryService == nil || dependencies.CategoryRepo == nil || dependencies.ProductService == nil ||
+	if dependencies.CategoryService == nil || dependencies.CategoryProducts == nil || dependencies.ProductService == nil ||
 		dependencies.ProductRepo == nil || dependencies.ProductMappingRepo == nil || dependencies.SKUMappingRepo == nil ||
 		dependencies.UserAuthService == nil || dependencies.MemberLevelService == nil || dependencies.SettingService == nil ||
 		dependencies.OrderService == nil || dependencies.PaymentService == nil || dependencies.PaymentStore == nil {

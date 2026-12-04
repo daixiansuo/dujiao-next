@@ -1719,6 +1719,7 @@ const messages = {
           inactive: '下架',
           clickToActivate: '点击上架',
           clickToDeactivate: '点击下架',
+          upstreamPaused: '上游暂停销售',
         },
         actions: {
           edit: '编辑',
@@ -6596,6 +6597,7 @@ const messages = {
           inactive: '下架',
           clickToActivate: '點擊上架',
           clickToDeactivate: '點擊下架',
+          upstreamPaused: '上游暫停銷售',
         },
         actions: {
           edit: '編輯',
@@ -11473,6 +11475,7 @@ const messages = {
           inactive: 'Inactive',
           clickToActivate: 'Click to activate',
           clickToDeactivate: 'Click to deactivate',
+          upstreamPaused: 'Upstream sales paused',
         },
         actions: {
           edit: 'Edit',

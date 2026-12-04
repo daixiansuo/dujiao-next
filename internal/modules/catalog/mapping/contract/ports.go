@@ -38,8 +38,18 @@ type SettingsProvider interface {
 
 // PurchaseItem 表示购买核验所需的本地规格与数量；调用方传入全部订单行。
 type PurchaseItem struct {
+	ProductID  uint
 	LocalSKUID uint
 	Quantity   int
+}
+
+// IsUpstreamProductActive 兼容旧映射的空状态；显式非正常状态一律停售。
+func IsUpstreamProductActive(status string) bool {
+	return status == "" || status == mappingdomain.UpstreamStatusActive
+}
+
+type CachedPurchaseChecker interface {
+	CheckCachedUpstreamPurchasable([]PurchaseItem) error
 }
 
 // PurchaseChecker 在收款前核验上游商品、规格及库存；查询失败必须返回错误。
@@ -70,7 +80,6 @@ type AvailabilitySKUMappingRepository interface {
 // AvailabilitySKURepository 分开写入停售、同步和价格字段，避免旧快照互相覆盖。
 type AvailabilitySKURepository interface {
 	SKURepository
-	SetInactive(id uint) error
 	UpdatePrices(id uint, price, cost money.Amount) error
 	UpdateSyncFields(item *productdomain.ProductSKU, applyPrice bool) error
 }

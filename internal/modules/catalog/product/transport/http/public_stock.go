@@ -3,6 +3,7 @@ package producthttp
 import (
 	"strings"
 
+	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
@@ -118,7 +119,7 @@ func (h *PublicHandler) decorateUpstreamStock(product *productdomain.Product, it
 	// 通过本地商品 ID 查找 product mapping
 	mapping, err := h.mappings.GetByLocalProductID(product.ID)
 	if err != nil || mapping == nil || !mapping.IsActive ||
-		mapping.UpstreamStatus == mappingdomain.UpstreamStatusInactive || mapping.UpstreamStatus == mappingdomain.UpstreamStatusDeleted {
+		!mappingcontract.IsUpstreamProductActive(mapping.UpstreamStatus) {
 		return
 	}
 

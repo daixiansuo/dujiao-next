@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -345,7 +344,7 @@ func (s *PaymentService) checkUpstreamPayment(input CreatePaymentInput) error {
 	}
 	purchases := make([]mappingcontract.PurchaseItem, 0, len(items))
 	for _, item := range items {
-		purchases = append(purchases, mappingcontract.PurchaseItem{LocalSKUID: item.SKUID, Quantity: item.Quantity})
+		purchases = append(purchases, mappingcontract.PurchaseItem{ProductID: item.ProductID, LocalSKUID: item.SKUID, Quantity: item.Quantity})
 	}
 	parent := input.Context
 	if parent == nil {
@@ -360,23 +359,14 @@ func (s *PaymentService) checkUpstreamPayment(input CreatePaymentInput) error {
 	return nil
 }
 
-// validateUpstreamPaymentInTx 在收款事务中重读本地停售状态，不能复用核验前的商品快照。
+// validateUpstreamPaymentInTx 使用收款事务内最新的运营开关和映射库存。
 func validateUpstreamPaymentInTx(order *orderdomain.Order, tx paymentcontract.Transaction) error {
-	for _, item := range upstreamPaymentItems(order) {
-		product, err := tx.Products().GetByID(strconv.FormatUint(uint64(item.ProductID), 10))
-		if err != nil {
-			return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
-		}
-		if product == nil || !product.IsActive || product.FulfillmentType != constants.FulfillmentTypeUpstream {
-			return mappingcontract.ErrUpstreamProductNotFound
-		}
-		sku, err := tx.ProductSKUs().GetByID(item.SKUID)
-		if err != nil {
-			return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
-		}
-		if sku == nil || !sku.IsActive || sku.ProductID != product.ID {
-			return mappingcontract.ErrUpstreamProductNotFound
-		}
+	items := upstreamPaymentItems(order)
+	purchases := make([]mappingcontract.PurchaseItem, 0, len(items))
+	for _, item := range items {
+		purchases = append(purchases, mappingcontract.PurchaseItem{
+			ProductID: item.ProductID, LocalSKUID: item.SKUID, Quantity: item.Quantity,
+		})
 	}
-	return nil
+	return tx.CheckCachedUpstreamPurchasable(purchases)
 }

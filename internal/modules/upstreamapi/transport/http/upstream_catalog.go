@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
@@ -123,7 +124,11 @@ func (h *Handler) ListProducts(c *gin.Context) {
 	}
 
 	// 补充上游对接商品的 SKU 库存
-	h.applyUpstreamStockToProducts(products)
+	if err := h.applyUpstreamStockToProducts(products); err != nil {
+		logger.Warnw("upstream_stock_lookup_failed", "error", err)
+		errorResponse(c, http.StatusInternalServerError, "internal_error", "failed to read product availability")
+		return
+	}
 
 	// 获取下游用户的会员等级
 	userID := getUpstreamUserID(c)
@@ -186,7 +191,11 @@ func (h *Handler) GetProduct(c *gin.Context) {
 	}
 
 	// 补充上游对接商品的 SKU 库存
-	h.applyUpstreamStockToProducts(products)
+	if err := h.applyUpstreamStockToProducts(products); err != nil {
+		logger.Warnw("upstream_stock_lookup_failed", "error", err)
+		errorResponse(c, http.StatusInternalServerError, "internal_error", "failed to read product availability")
+		return
+	}
 
 	// 获取下游用户的会员等级
 	userID := getUpstreamUserID(c)
@@ -209,7 +218,7 @@ func (h *Handler) GetProduct(c *gin.Context) {
 
 // applyUpstreamStockToProducts 为 upstream 类型商品的 SKU 填充上游库存数据
 // 从 SKU 映射中读取 UpstreamStock，写入 ProductSKU 的虚拟字段，供 computeSKUStock 使用
-func (h *Handler) applyUpstreamStockToProducts(products []productdomain.Product) {
+func (h *Handler) applyUpstreamStockToProducts(products []productdomain.Product) error {
 	// 同时校验商品映射和 SKU 映射，避免把已停用映射的旧库存继续输出给下游。
 	productIDs := make([]uint, 0, len(products))
 	for i := range products {
@@ -217,16 +226,19 @@ func (h *Handler) applyUpstreamStockToProducts(products []productdomain.Product)
 			productIDs = append(productIDs, products[i].ID)
 		}
 	}
-	mappingByProduct := make(map[uint]mappingdomain.Mapping)
-	if len(productIDs) > 0 && h.ProductMappings != nil {
-		mappings, err := h.ProductMappings.ListByLocalProductIDs(productIDs)
-		if err == nil {
-			for _, mapping := range mappings {
-				mappingByProduct[mapping.LocalProductID] = mapping
-			}
-		} else {
-			logger.Warnw("upstream_product_mapping_lookup_failed", "error", err)
-		}
+	if len(productIDs) == 0 {
+		return nil
+	}
+	if h.ProductMappings == nil || h.SKUMappings == nil {
+		return mappingcontract.ErrUpstreamCheckFailed
+	}
+	mappings, err := h.ProductMappings.ListByLocalProductIDs(productIDs)
+	if err != nil {
+		return err
+	}
+	mappingByProduct := make(map[uint]mappingdomain.Mapping, len(mappings))
+	for _, mapping := range mappings {
+		mappingByProduct[mapping.LocalProductID] = mapping
 	}
 	for i := range products {
 		p := &products[i]
@@ -234,24 +246,29 @@ func (h *Handler) applyUpstreamStockToProducts(products []productdomain.Product)
 			continue
 		}
 		productMapping, exists := mappingByProduct[p.ID]
-		available := exists && p.IsActive && productMapping.IsActive &&
-			productMapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive && productMapping.UpstreamStatus != mappingdomain.UpstreamStatusDeleted
-		if !available {
-			p.IsActive = false
-		}
+		available := exists && p.IsActive && productMapping.IsActive && mappingcontract.IsUpstreamProductActive(productMapping.UpstreamStatus)
+		hasActiveSKU := false
 		for j := range p.SKUs {
 			sku := &p.SKUs[j]
 			sku.UpstreamStock = 0
-			if !available || !sku.IsActive || h.SKUMappings == nil {
+			if !available || !sku.IsActive {
+				sku.IsActive = false
 				continue
 			}
 			mapping, err := h.SKUMappings.GetByLocalSKUID(sku.ID)
-			if err != nil || mapping == nil || mapping.ProductMappingID != productMapping.ID || !mapping.UpstreamIsActive || mapping.UpstreamStock < -1 {
+			if err != nil {
+				return err
+			}
+			if mapping == nil || mapping.ProductMappingID != productMapping.ID || !mapping.UpstreamIsActive || mapping.UpstreamStock < -1 {
+				sku.IsActive = false
 				continue
 			}
+			hasActiveSKU = true
 			sku.UpstreamStock = mapping.UpstreamStock
 		}
+		p.IsActive = available && hasActiveSKU
 	}
+	return nil
 }
 
 // resolveEffectiveFulfillmentTypes 批量解析映射商品的真实交付类型

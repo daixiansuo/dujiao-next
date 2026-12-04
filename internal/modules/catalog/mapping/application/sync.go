@@ -358,7 +358,7 @@ func (s *Service) syncProductFromData(mapping *mappingdomain.Mapping, conn *site
 	markup := ResolveCategoryMarkup(conn.PriceMarkupPercent, conn.CategoryMarkups, product.CategoryID, parents)
 	unit := s.transactions.(mappingcontract.AvailabilityUnitOfWork)
 	err := unit.WithinAvailabilityTransaction(func(repos mappingcontract.AvailabilityRepositories) error {
-		fresh, err := repos.Mappings.GetByID(mapping.ID)
+		fresh, err := repos.Mappings.GetByIDForUpdate(mapping.ID)
 		if err != nil {
 			return err
 		}
@@ -463,7 +463,7 @@ func (s *Service) syncProductFromData(mapping *mappingdomain.Mapping, conn *site
 }
 
 // persistAvailability 原子更新库存及停售。at 是发请求前的采样时间，防止旧响应覆盖新拒绝。
-// 恢复只刷新上游状态，不重新上架本地商品和规格，也不改变运营的同步开关。
+// 商品及规格的运营开关独立保存，上游恢复后由目录和交易读取最新映射。
 func (s *Service) persistAvailability(mappingID uint, product *upstream.UpstreamProduct, status string, at time.Time) error {
 	unit, ok := s.transactions.(mappingcontract.AvailabilityUnitOfWork)
 	if !ok {
@@ -472,8 +472,10 @@ func (s *Service) persistAvailability(mappingID uint, product *upstream.Upstream
 	if product == nil {
 		return upstream.ErrUpstreamInvalidResponse
 	}
+	var priorStatus string
+	var changedSKUs int
 	err := unit.WithinAvailabilityTransaction(func(repos mappingcontract.AvailabilityRepositories) error {
-		mapping, err := repos.Mappings.GetByID(mappingID)
+		mapping, err := repos.Mappings.GetByIDForUpdate(mappingID)
 		if err != nil {
 			return err
 		}
@@ -483,6 +485,7 @@ func (s *Service) persistAvailability(mappingID uint, product *upstream.Upstream
 		if mapping.LastSyncedAt != nil && mapping.LastSyncedAt.After(at) {
 			return fmt.Errorf("mapping %d has newer availability", mappingID)
 		}
+		priorStatus = mapping.UpstreamStatus
 		// 各入口统一先锁映射、再锁规格，避免 PostgreSQL 并发时形成反向锁等待。
 		if err := repos.Mappings.UpdateSyncState(mappingID, status, at); err != nil {
 			return err
@@ -495,11 +498,7 @@ func (s *Service) persistAvailability(mappingID uint, product *upstream.Upstream
 			return mappingcontract.ErrMappingNotFound
 		}
 		available := status == mappingdomain.UpstreamStatusActive && product.IsActive
-		if !available && local.IsActive {
-			if err := repos.Products.QuickUpdate(strconv.FormatUint(uint64(local.ID), 10), map[string]interface{}{"is_active": false}); err != nil {
-				return err
-			}
-		}
+		changed := priorStatus != status
 		byID := make(map[uint]upstream.UpstreamSKU, len(product.SKUs))
 		for _, sku := range product.SKUs {
 			byID[sku.ID] = sku
@@ -514,19 +513,26 @@ func (s *Service) persistAvailability(mappingID uint, product *upstream.Upstream
 			if active {
 				stock = sku.StockQuantity
 			}
+			if sm.UpstreamIsActive != active {
+				changedSKUs++
+			}
+			changed = changed || sm.UpstreamIsActive != active || sm.UpstreamStock != stock
 			if err := repos.SKUMappings.UpdateStockState(sm.ID, stock, active, at); err != nil {
 				return err
 			}
-			if !active {
-				if err := repos.SKUs.SetInactive(sm.LocalSKUID); err != nil {
-					return err
-				}
-			}
+		}
+		if changed {
+			// 下游按商品更新时间拉取变更，只在状态或库存实际变化时推进。
+			return repos.Products.QuickUpdate(strconv.FormatUint(uint64(local.ID), 10), map[string]interface{}{"updated_at": time.Now()})
 		}
 		return nil
 	})
 	if err != nil {
 		logger.Warnw("upstream_availability_write_failed", "mapping_id", mappingID, "status", status, "error", err)
+	} else if priorStatus != status || changedSKUs > 0 {
+		logger.Infow("upstream_availability_changed", "mapping_id", mappingID,
+			"upstream_product_id", product.ID, "previous_status", priorStatus, "status", status,
+			"changed_skus", changedSKUs, "observed_at", at)
 	}
 	return err
 }
@@ -566,7 +572,7 @@ func (s *Service) CheckUpstreamPurchasable(ctx context.Context, items []mappingc
 		if err != nil {
 			return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
 		}
-		if sku == nil || !sku.IsActive {
+		if sku == nil || !sku.IsActive || (item.ProductID != 0 && sku.ProductID != item.ProductID) {
 			return mappingcontract.ErrUpstreamProductNotFound
 		}
 		local, err := s.products.GetByID(strconv.FormatUint(uint64(sku.ProductID), 10))
@@ -596,7 +602,7 @@ func (s *Service) CheckUpstreamPurchasable(ctx context.Context, items []mappingc
 		if !mapping.IsActive {
 			return mappingcontract.ErrMappingInactive
 		}
-		if mapping.UpstreamStatus != "" && mapping.UpstreamStatus != mappingdomain.UpstreamStatusActive || !sm.UpstreamIsActive {
+		if !mappingcontract.IsUpstreamProductActive(mapping.UpstreamStatus) || !sm.UpstreamIsActive {
 			return mappingcontract.ErrUpstreamProductNotFound
 		}
 		group := groups[mapping.ID]
@@ -710,7 +716,7 @@ func (s *Service) CheckUpstreamPurchasable(ctx context.Context, items []mappingc
 }
 
 // ReportUpstreamUnavailable 消费采购的结构化拒绝，仅更新被拒绝商品或规格。
-// 库存不足保持 SKU 启用，以便下一次补货自然恢复；其他停售需运营复售。
+// 库存不足只更新库存，其余拒绝暂停对应上游商品或规格。
 func (s *Service) ReportUpstreamUnavailable(ctx context.Context, productID, skuID uint, code string) error {
 	code = strings.ToLower(strings.TrimSpace(code))
 	if ctx != nil {
@@ -740,7 +746,7 @@ func (s *Service) ReportUpstreamUnavailable(ctx context.Context, productID, skuI
 		}
 		outOfStock := code == "product_out_of_stock" || code == "sku_out_of_stock" || code == "insufficient_stock"
 		err := unit.WithinAvailabilityTransaction(func(repos mappingcontract.AvailabilityRepositories) error {
-			fresh, err := repos.Mappings.GetByID(mapping.ID)
+			fresh, err := repos.Mappings.GetByIDForUpdate(mapping.ID)
 			if err != nil {
 				return err
 			}
@@ -758,13 +764,12 @@ func (s *Service) ReportUpstreamUnavailable(ctx context.Context, productID, skuI
 			if sm == nil || sm.ProductMappingID != mapping.ID {
 				return mappingcontract.ErrMappingNotFound
 			}
-			if err := repos.SKUMappings.UpdateStockState(sm.ID, 0, outOfStock && sm.UpstreamIsActive, at); err != nil {
+			active := outOfStock && sm.UpstreamIsActive
+			if err := repos.SKUMappings.UpdateStockState(sm.ID, 0, active, at); err != nil {
 				return err
 			}
-			if !outOfStock {
-				if err := repos.SKUs.SetInactive(skuID); err != nil {
-					return err
-				}
+			if sm.UpstreamIsActive != active || sm.UpstreamStock != 0 {
+				return repos.Products.QuickUpdate(strconv.FormatUint(uint64(productID), 10), map[string]interface{}{"updated_at": time.Now()})
 			}
 			return nil
 		})

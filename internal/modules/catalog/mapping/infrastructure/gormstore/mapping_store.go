@@ -92,8 +92,25 @@ func (r *MappingStore) Create(mapping *mappingdomain.Mapping) error {
 	return r.db.Create(mapping).Error
 }
 
-func (r *MappingStore) Update(mapping *mappingdomain.Mapping) error {
-	return r.db.Save(mapping).Error
+// SetEnabled 只修改映射开关，并将实际变化通知下游的增量同步。
+func (r *MappingStore) SetEnabled(id uint, enabled bool) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		mapping, err := r.WithTx(tx).GetByIDForUpdate(id)
+		if err != nil {
+			return err
+		}
+		if mapping == nil {
+			return mappingcontract.ErrMappingNotFound
+		}
+		if mapping.IsActive == enabled {
+			return nil
+		}
+		if err := tx.Model(&mappingdomain.Mapping{}).Where("id = ?", id).Update("is_active", enabled).Error; err != nil {
+			return err
+		}
+		return tx.Table("products").Where("id = ? AND deleted_at IS NULL", mapping.LocalProductID).
+			UpdateColumn("updated_at", time.Now()).Error
+	})
 }
 
 // UpdateUpstreamCategoryID 只写 upstream_category_id 一列，供回填旧映射使用。

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
@@ -688,6 +689,7 @@ func (h *AdminProductHandler) applyUpstreamDisplayTypes(products []productdomain
 	idxMap := make(map[uint]int) // localProductID -> products slice index
 	for i := range products {
 		if products[i].FulfillmentType == constants.FulfillmentTypeUpstream {
+			products[i].UpstreamSaleBlocked = true
 			upstreamIDs = append(upstreamIDs, products[i].ID)
 			idxMap[products[i].ID] = i
 		}
@@ -718,7 +720,7 @@ func (h *AdminProductHandler) applyUpstreamDisplayTypes(products []productdomain
 
 		// 获取 SKU 映射以填充库存字段
 		skuMappings, err := h.skuMappings.ListByProductMapping(mp.ID)
-		if err != nil || len(skuMappings) == 0 {
+		if err != nil || len(skuMappings) == 0 || !mp.IsActive || !mappingcontract.IsUpstreamProductActive(mp.UpstreamStatus) {
 			continue
 		}
 
@@ -733,10 +735,11 @@ func (h *AdminProductHandler) applyUpstreamDisplayTypes(products []productdomain
 		for j := range p.SKUs {
 			sku := &p.SKUs[j]
 			sm, found := skuMappingByLocal[sku.ID]
-			if !found || !sm.UpstreamIsActive {
+			if !sku.IsActive || !found || !sm.UpstreamIsActive || sm.UpstreamStock < -1 {
 				continue
 			}
 
+			p.UpstreamSaleBlocked = false
 			if sm.UpstreamStock == -1 {
 				hasUnlimited = true
 			} else {

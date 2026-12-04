@@ -1,7 +1,6 @@
 package application
 
 import (
-	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
 
@@ -34,15 +33,15 @@ func ResolvePaymentExpireMinutes(settingService *settingsapp.Service, defaultMin
 	return minutes
 }
 
-func resolveProductOrderSKU(productSKURepo productcontract.SKURepository, product *productdomain.Product, rawSKUID uint) (*productdomain.ProductSKU, error) {
+func (s *OrderService) resolveProductOrderSKU(product *productdomain.Product, rawSKUID uint) (*productdomain.ProductSKU, error) {
 	if product == nil || product.ID == 0 {
 		return nil, ErrProductNotAvailable
 	}
-	if productSKURepo == nil {
+	if s.productSKURepo == nil {
 		return nil, ErrProductSKUInvalid
 	}
 	if rawSKUID > 0 {
-		sku, err := productSKURepo.GetByID(rawSKUID)
+		sku, err := s.productSKURepo.GetByID(rawSKUID)
 		if err != nil {
 			return nil, err
 		}
@@ -52,9 +51,23 @@ func resolveProductOrderSKU(productSKURepo productcontract.SKURepository, produc
 		return sku, nil
 	}
 
-	activeSKUs, err := productSKURepo.ListByProduct(product.ID, true)
-	if err != nil {
-		return nil, err
+	var activeSKUs []productdomain.ProductSKU
+	if product.FulfillmentType == constants.FulfillmentTypeUpstream {
+		// 省略规格 ID 时，按公开目录的有效规格选择，避免把上游停售规格计入默认选择。
+		effective, err := s.productRepo.GetBySlug(product.Slug, true)
+		if err != nil {
+			return nil, err
+		}
+		if effective == nil || effective.ID != product.ID {
+			return nil, ErrProductNotAvailable
+		}
+		activeSKUs = effective.SKUs
+	} else {
+		skus, err := s.productSKURepo.ListByProduct(product.ID, true)
+		if err != nil {
+			return nil, err
+		}
+		activeSKUs = skus
 	}
 	if len(activeSKUs) == 1 {
 		return &activeSKUs[0], nil

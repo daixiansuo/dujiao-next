@@ -59,10 +59,22 @@ func TestApplyUpstreamStockRequiresActiveProductAndSKUMappings(t *testing.T) {
 				skuMapping.mapping.UpstreamStock = -2
 			}
 			handler := &Handler{Dependencies: Dependencies{ProductMappings: productMappings, SKUMappings: skuMapping}}
-			handler.applyUpstreamStockToProducts(products)
+			err := handler.applyUpstreamStockToProducts(products)
+			if scenario == "product_mapping_error" || scenario == "sku_mapping_error" {
+				if err == nil {
+					t.Fatal("mapping lookup failure must fail the catalog response")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
 			want := 0
 			if scenario == "normal" {
 				want = 17
+			}
+			if products[0].IsActive != (want > 0) || products[0].SKUs[0].IsActive != (want > 0) {
+				t.Fatalf("invalid upstream availability: %+v", products[0])
 			}
 			if products[0].SKUs[0].UpstreamStock != want {
 				t.Fatalf("stock want %d got %d", want, products[0].SKUs[0].UpstreamStock)
