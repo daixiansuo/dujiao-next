@@ -1,0 +1,52 @@
+internal/modules/catalog/product/transport/http/public_stock.go
+  s_c42a5903007fb0::t_76a50502a682e4 6,122
+internal/modules/order/application/order_service_validate.go
+  s_c42a5903007fb0::t_75b25cf8051b79 125
+internal/modules/payment/application/payment_service_capture.go
+  s_c42a5903007fb0::t_479973a8c0a11e 347
+openspec/changes/archive/2026-12-04-restore-upstream-sale-availability/tasks.md
+  s_c42a5903007fb0::t_fef3f0a0dbae11 1-13
+internal/modules/order/application/order_service.go
+  s_c42a5903007fb0::t_75b25cf8051b79 863
+  s_c42a5903007fb0::t_479973a8c0a11e 867
+openspec/specs/upstream-sale-availability/spec.md
+  s_c42a5903007fb0::t_fef3f0a0dbae11 46,48,51-63,66-67,70-86
+internal/modules/catalog/mapping/application/sync_test.go
+  s_c42a5903007fb0::t_75b25cf8051b79 360-361
+openspec/changes/archive/2026-12-04-restore-upstream-sale-availability/proposal.md
+  s_c42a5903007fb0::t_9325444acb2180 1-23
+internal/modules/catalog/product/store/gormstore/product_store.go
+  s_c42a5903007fb0::t_76a50502a682e4 52-63,65-72,75,77-100,158,295,367,443
+internal/modules/channelapi/transport/http/channel_catalog.go
+  s_c42a5903007fb0::t_76a50502a682e4 8,50,208-210,293-296,522,528,536-539,543,563,576,580-582,585,594-595,597,600-602,608-616,619-620,666-667,669-671
+internal/modules/order/application/value.go
+  s_c42a5903007fb0::t_75b25cf8051b79 36,40,44,54-60,62-70
+  s_c42a5903007fb0::t_479973a8c0a11e 61
+internal/modules/payment/application/payment_service_wallet_test.go
+  s_c42a5903007fb0::t_479973a8c0a11e 1920,1924,1929,2040,2104-2152,2154-2175
+  s_c42a5903007fb0::t_4152b6fa6c4945 2153
+internal/bootstrap/catalogmapping/pricing_test.go
+  s_c42a5903007fb0::t_fd2a5c62380f29 21,23,356,520,612,663,666,757,765,777,779,831,896,963,1010,1120-1198
+internal/modules/catalog/mapping/application/sync.go
+  s_c42a5903007fb0::t_479973a8c0a11e 575
+  s_c42a5903007fb0::t_75b25cf8051b79 361,466,475-476,478,749
+internal/modules/order/application/upstream_purchase_test.go
+  s_c42a5903007fb0::t_75b25cf8051b79 124-135
+  s_c42a5903007fb0::t_479973a8c0a11e 7,11,13,15-16,29-30,39-40,43-44,48-49,114,118,122-123,136-163
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "development:1.5.9+local.20261123",
+  "base_commit_sha": "8b0c4a99ffb1b2a19c575935f26ff421ccc75ce8",
+  "prompts": {},
+  "sessions": {
+    "s_c42a5903007fb0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23eeb-fe51-7a20-8fcf-15f65cfbb761",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "xiansuo.dai <xiansuo.dai@ly.com>"
+    }
+  }
+}
