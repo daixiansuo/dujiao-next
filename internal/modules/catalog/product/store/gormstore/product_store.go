@@ -49,13 +49,15 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 	return r.list(filter, "sort_order DESC, created_at DESC")
 }
 
+const activeMappingConditions = `pm.deleted_at IS NULL AND pm.is_active = true AND pm.upstream_status IN ('active', '')
+	AND sm.deleted_at IS NULL AND sm.upstream_is_active = true AND sm.upstream_stock >= -1`
+
 // activeMappedSKU 判断上游商品与规格映射可用；零库存仍是有效规格。
 func activeMappedSKU(productID, skuID string) string {
 	return `EXISTS (SELECT 1 FROM product_mappings pm
 		JOIN sku_mappings sm ON sm.product_mapping_id = pm.id
 		WHERE pm.local_product_id = ` + productID + ` AND sm.local_sku_id = ` + skuID + `
-		AND pm.deleted_at IS NULL AND pm.is_active = true AND pm.upstream_status IN ('active', '')
-		AND sm.deleted_at IS NULL AND sm.upstream_is_active = true AND sm.upstream_stock >= -1)`
+		AND ` + activeMappingConditions + `)`
 }
 
 func storefrontOrder() string {
@@ -244,9 +246,12 @@ func applyStockStatusFilter(query *gorm.DB, status string, lowStockThreshold int
 	// auto 库存子查询（可用卡密数）
 	const autoStockCount = "COALESCE((SELECT COUNT(*) FROM card_secrets cs WHERE cs.product_id = products.id AND cs.status = 'available' AND cs.deleted_at IS NULL), 0)"
 
-	// upstream 库存子查询（通过 product_mappings + sku_mappings）
-	const upstreamUnlimitedExists = "EXISTS (SELECT 1 FROM product_mappings pm JOIN sku_mappings sm ON sm.product_mapping_id = pm.id AND sm.deleted_at IS NULL WHERE pm.local_product_id = products.id AND pm.deleted_at IS NULL AND sm.upstream_stock = -1)"
-	const upstreamStockSum = "COALESCE((SELECT SUM(CASE WHEN sm.upstream_stock > 0 THEN sm.upstream_stock ELSE 0 END) FROM product_mappings pm JOIN sku_mappings sm ON sm.product_mapping_id = pm.id AND sm.deleted_at IS NULL WHERE pm.local_product_id = products.id AND pm.deleted_at IS NULL), 0)"
+	// upstream 只汇总目录中有效的本地规格和映射；人工关闭规格的旧库存不能参与筛选。
+	const upstreamStockRows = `FROM product_mappings pm JOIN sku_mappings sm ON sm.product_mapping_id = pm.id
+		JOIN product_skus ps ON ps.id = sm.local_sku_id AND ps.product_id = pm.local_product_id
+		WHERE pm.local_product_id = products.id AND ps.deleted_at IS NULL AND ps.is_active = true AND ` + activeMappingConditions
+	const upstreamUnlimitedExists = "EXISTS (SELECT 1 " + upstreamStockRows + " AND sm.upstream_stock = -1)"
+	const upstreamStockSum = "COALESCE((SELECT SUM(CASE WHEN sm.upstream_stock > 0 THEN sm.upstream_stock ELSE 0 END) " + upstreamStockRows + "), 0)"
 
 	switch status {
 	case "low":

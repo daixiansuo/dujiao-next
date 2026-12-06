@@ -56,6 +56,69 @@ func setupProductStoreTest(t *testing.T) (*ProductStore, *gorm.DB) {
 	return NewProductStore(db), db
 }
 
+func TestUpstreamStockFiltersUseEffectiveSKUs(t *testing.T) {
+	for _, state := range []string{"local_off", "sku_off", "mapping_off", "upstream_off", "sku_deleted", "invalid_stock", "available", "unlimited"} {
+		t.Run(state, func(t *testing.T) {
+			store, db := setupProductStoreTest(t)
+			product := createManualProduct(t, store, "effective-stock", 0, 0, 0)
+			if err := db.Model(product).Update("fulfillment_type", constants.FulfillmentTypeUpstream).Error; err != nil {
+				t.Fatal(err)
+			}
+			zero := createManualSKU(t, db, product.ID, "ZERO", 0, 0, 0, true)
+			other := createManualSKU(t, db, product.ID, "OTHER", 0, 0, 0, state != "local_off")
+			mapping := mappingdomain.Mapping{LocalProductID: product.ID, ConnectionID: 1, UpstreamProductID: 100, IsActive: true, UpstreamStatus: mappingdomain.UpstreamStatusActive}
+			if err := db.Create(&mapping).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, sku := range []*productdomain.ProductSKU{zero, other} {
+				stock := 0
+				if sku.ID == other.ID {
+					stock = 50
+					if state == "unlimited" || state == "local_off" {
+						stock = -1
+					}
+					if state == "invalid_stock" {
+						stock = -2
+					}
+				}
+				sm := mappingdomain.SKUMapping{ProductMappingID: mapping.ID, LocalSKUID: sku.ID, UpstreamSKUID: sku.ID + 100, UpstreamIsActive: true, UpstreamStock: stock}
+				if err := db.Create(&sm).Error; err != nil {
+					t.Fatal(err)
+				}
+				if sku.ID == other.ID && state == "sku_off" {
+					if err := db.Model(&sm).Update("upstream_is_active", false).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			switch state {
+			case "mapping_off":
+				if err := db.Model(&mapping).Update("is_active", false).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "upstream_off":
+				if err := db.Model(&mapping).Update("upstream_status", mappingdomain.UpstreamStatusInactive).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "sku_deleted":
+				if err := db.Model(other).Update("deleted_at", time.Now()).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, status := range []string{"low", "normal", "unlimited"} {
+				_, total, err := store.List(productcontract.ListFilter{StockStatus: status})
+				want := int64(0)
+				if status == "normal" && state == "available" || status == "unlimited" && state == "unlimited" || status == "low" && state != "available" && state != "unlimited" {
+					want = 1
+				}
+				if err != nil || total != want {
+					t.Fatalf("stock filter %s total=%d want=%d err=%v", status, total, want, err)
+				}
+			}
+		})
+	}
+}
+
 func createManualProduct(t *testing.T, repo *ProductStore, slug string, total int, locked int, sold int) *productdomain.Product {
 	t.Helper()
 	product := &productdomain.Product{

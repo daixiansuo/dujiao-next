@@ -1242,7 +1242,8 @@ func TestSyncPreservesConcurrentLocalProductEdits(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					wantFields := []string{"updated_at"}
+					// 库存与交付类型变化分别在停售事务、完整同步事务通知下游。
+					wantFields := []string{"updated_at", "updated_at"}
 					wantForm := jsonmap.JSON{"local": "form"}
 					if schema.form != nil {
 						wantFields = append(wantFields, "manual_form_schema_json")
