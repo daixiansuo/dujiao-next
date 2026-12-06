@@ -123,7 +123,7 @@
           :alt="title"
           loading="lazy"
           decoding="async"
-          class="h-full w-full object-contain"
+          class="h-full w-full object-contain dark:scale-[1.08]"
           @error="handleImageError"
         />
         <div

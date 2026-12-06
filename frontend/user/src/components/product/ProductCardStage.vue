@@ -23,7 +23,7 @@ watch(() => props.src, () => { paused.value = false })
   <div class="card-stage" :style="cardSurface" :class="{ 'is-paused': paused }" role="group" :aria-label="alt" @error.capture="emit('imageError')">
     <div :key="src" class="card-float">
       <div class="card-rotate">
-        <div v-for="depth in [-1, 0, 1]" :key="depth" class="card-edge" :style="{ transform: `translateZ(${depth}px)` }" aria-hidden="true"></div>
+        <div v-for="depth in [-1, -0.5, 0, 0.5, 1, 1.5, 2, 2.5]" :key="depth" class="card-edge" :style="{ transform: `translateZ(${depth}px)` }" aria-hidden="true"></div>
         <div class="card-face card-front">
           <SmartImage :src="src" :alt="alt" loading="eager" img-class="h-full w-full object-contain" />
         </div>
@@ -78,7 +78,11 @@ watch(() => props.src, () => { paused.value = false })
   position: absolute;
   inset: 0;
   border-radius: var(--card-radius);
-  background: var(--card-art) center / cover, var(--ui-bg-muted);
+  /* 密排薄层连接两面，侧沿只保留卡面配色，避开原图留白与阴影。 */
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 24%), transparent 25%, rgb(16 12 29 / 18%)),
+    var(--card-art) center / 108% 108%,
+    var(--ui-bg-muted);
 }
 
 .card-face {
@@ -94,12 +98,25 @@ watch(() => props.src, () => { paused.value = false })
 .card-front {
   display: grid;
   background: var(--ui-bg-muted);
-  transform: translateZ(1.5px);
+  transform: translateZ(3px);
+  box-shadow: 0 10px 18px -14px rgb(16 12 29 / 28%);
 }
 
 .card-front :deep(img) {
   /* 原卡面自带的留白与阴影在展示时统一裁掉，保留原始图片。 */
-  transform: scale(1.06);
+  transform: scale(1.08);
+}
+
+.card-front::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 0 0.75px rgb(255 255 255 / 18%),
+    inset 0 0.75px 0 rgb(255 255 255 / 24%),
+    inset 0 -0.75px 0 rgb(16 12 29 / 16%);
+  pointer-events: none;
 }
 
 .card-back {
