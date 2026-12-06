@@ -75,7 +75,7 @@
             :aria-pressed="activeGroup?.id === group.id"
             @click="selectCategory(group.id)"
           >
-            <img v-if="group.icon" :src="getImageUrl(group.icon)" alt="" loading="lazy" class="h-4 w-4 shrink-0 rounded-full object-cover" />
+            <img v-if="group.icon" :src="getImageUrl(group.icon)" alt="" loading="lazy" class="h-4 w-4 shrink-0 rounded-full object-cover" :class="{ 'dark:invert': group.slug === 'apple' }" />
             {{ getLocalizedText(group.name) }}
           </button>
         </AtelierCategoryRail>

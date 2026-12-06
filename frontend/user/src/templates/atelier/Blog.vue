@@ -30,7 +30,7 @@
           :label="t('blog.categoryLabel')"
         >
           <button
-            v-for="category in [{ id: null, name: null }, ...categories]"
+            v-for="category in [{ id: null, name: null, slug: '', icon: '' }, ...categories]"
             :key="category.id ?? 'all'"
             type="button"
             class="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-primary"
@@ -39,6 +39,7 @@
             @click="changeCategory(category.id)"
           >
             <LayoutGrid v-if="category.id === null" class="h-3.5 w-3.5" aria-hidden="true" />
+            <img v-else-if="category.icon" :src="getImageUrl(category.icon)" alt="" loading="lazy" class="h-4 w-4 shrink-0 object-contain" :class="{ 'dark:invert': category.slug === 'apple' }" />
             {{ category.id === null ? t('blog.allCategories') : getLocalizedText(category.name) }}
           </button>
         </AtelierCategoryRail>

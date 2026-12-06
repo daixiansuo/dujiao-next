@@ -30,7 +30,7 @@ export function usePostList(
   const total = ref(0)
   const totalPages = ref(0)
   const searchKeyword = ref('')
-  const categories = ref<Array<{ id: number; name: Record<string, string> }>>([])
+  const categories = ref<Array<{ id: number; name: Record<string, string>; slug?: string; icon?: string }>>([])
   const selectedCategory = ref<number | null>(null)
   const categoryFilterEnabled = type === 'blog' && options.categoryFilter === true
   let requestVersion = 0
