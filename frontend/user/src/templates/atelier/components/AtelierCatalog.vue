@@ -132,7 +132,7 @@
           <h2 class="truncate text-lg font-bold tracking-[-0.02em] text-foreground">
             {{ selectedName || t('atelier.catalogHeading') }}
           </h2>
-          <span v-if="!loading && displayTotal > 0" class="font-mono text-xs text-muted-foreground">
+          <span v-if="!loading && !loadFailed && displayTotal > 0" class="font-mono text-xs text-muted-foreground">
             {{ displayTotal }}
           </span>
         </div>
@@ -186,6 +186,15 @@
           </div>
         </div>
       </div>
+
+      <EmptyState
+        v-else-if="loadFailed"
+        size="lg"
+        icon="alert"
+        :title="t('emptyState.error')"
+        :action-label="t('emptyState.retry')"
+        @action="loadProducts"
+      />
 
       <!-- 真实商品分组展示（统一分组标题，内部按视图模式切换规格横表或精密卡片网格） -->
       <template v-else-if="groups.length > 0">
@@ -348,6 +357,9 @@ const { getLocalizedText } = useLocalized()
 
 const {
   loading,
+  loadFailed,
+  loadProducts,
+  completeHome,
   products,
   selectedCategory,
   searchQuery,
@@ -363,12 +375,20 @@ const {
   initialize,
   cleanup,
 } = useProductList({
+  completeHome: true,
   pageSize: 24,
   homeRouteName: props.homeRouteName,
   getScrollTop: () => Math.max(0, (shelfRef.value?.getBoundingClientRect().top ?? 0) + window.scrollY - 92),
 })
 
-const groups = useProductListGroups(products, categoryMap)
+const productGroups = useProductListGroups(products, categoryMap)
+const groups = computed(() => {
+  if (!completeHome.value) return productGroups.value
+  // 沿用导航中的根分类顺序，未匹配分类的商品仍保留在末尾。
+  const order = new Map(categoryGroups.value.map((group, index) => [group.id, index]))
+  const rank = (id: number | null) => order.get(id ?? 0) ?? order.size
+  return [...productGroups.value].sort((a, b) => rank(a.categoryId) - rank(b.categoryId))
+})
 const categoryFilterRows = computed(() => buildCategoryFilterRows(categoryGroups.value, selectedCategory.value))
 // 只展示最深一层的同级选项；返回上级后恢复该层，筛选与 URL 仍由 useProductList 统一管理。
 const activeCategoryRow = computed(() => categoryFilterRows.value[categoryFilterRows.value.length - 1])

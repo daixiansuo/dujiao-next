@@ -1,11 +1,14 @@
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { productAPI, categoryAPI } from '../api'
 import { buildCategoryGroups, createCategoryMap, getCategoryAncestors, type PublicCategory } from '../utils/category'
+import { loadHomeCatalog } from '../utils/homeCatalog'
 import { debounceAsync } from '../utils/debounce'
 import { resetListScrollSignal, resolveListScrollSignal } from '../utils/listScrollSignal'
 
 export interface UseProductListOptions {
+  /** 仅在未筛选的首页合并全部商品页。 */
+  completeHome?: boolean
   pageSize?: number
   homeRouteName?: string
   /** 翻页后滚动到的纵向位置，默认回到页面顶部 */
@@ -25,6 +28,7 @@ export function useProductList(options: UseProductListOptions = {}) {
   const route = useRoute()
 
   const loading = ref(true)
+  const loadFailed = ref(false)
   const products = ref<any[]>([])
   const categories = ref<PublicCategory[]>([])
   const selectedCategory = ref<number | null>(null)
@@ -38,6 +42,11 @@ export function useProductList(options: UseProductListOptions = {}) {
   const categoryGroups = computed(() => buildCategoryGroups(categories.value))
   const categoryMap = computed(() => createCategoryMap(categories.value))
 
+  // 列表模式下商品中心也复用首页组件，须判断实际路由。
+  const completeHome = computed(() => !!options.completeHome && route.name === 'home' &&
+    !selectedCategory.value && !searchQuery.value.trim())
+  let requestId = 0
+  let appliedCompleteHome = false
   let initializing = true
   // 记录最近一次真正用于请求的页码/关键词，URL 监听据此判断是否需要重新加载。
   // 不能用 currentPage / searchQuery 比对：它们可能已被 changePage、清空搜索等提前改写过。
@@ -120,13 +129,26 @@ export function useProductList(options: UseProductListOptions = {}) {
   }
 
   const loadProducts = async () => {
+    const id = ++requestId
+    const isCurrent = () => id === requestId
     loading.value = true
+    loadFailed.value = false
     resetListScrollSignal()
     const page = currentPage.value
     const keyword = searchQuery.value.trim()
     appliedPage = page
     appliedKeyword = keyword
+    appliedCompleteHome = completeHome.value
     try {
+      if (completeHome.value) {
+        const items = await loadHomeCatalog(async params => (await productAPI.list(params)).data, isCurrent)
+        if (!items || !isCurrent()) return
+        products.value = items
+        total.value = items.length
+        totalPages.value = 1
+        currentPage.value = 1
+        return
+      }
       const params: any = {
         page,
         page_size: pageSize.value,
@@ -138,6 +160,7 @@ export function useProductList(options: UseProductListOptions = {}) {
         params.search = keyword
       }
       const response = await productAPI.list(params)
+      if (!isCurrent()) return
       products.value = response.data.data || []
       if (response.data.pagination) {
         totalPages.value = response.data.pagination.total_page || 0
@@ -153,10 +176,14 @@ export function useProductList(options: UseProductListOptions = {}) {
         return
       }
     } catch (error) {
+      if (!isCurrent()) return
+      loadFailed.value = true
       console.error('Failed to load products:', error)
     } finally {
-      loading.value = false
-      resolveListScrollSignal()
+      if (isCurrent()) {
+        loading.value = false
+        resolveListScrollSignal()
+      }
     }
   }
 
@@ -170,6 +197,11 @@ export function useProductList(options: UseProductListOptions = {}) {
   }
 
   const debouncedLoadProducts = debounceAsync(loadProducts, 300)
+  const scheduleLoad = () => {
+    // 防抖等待期间也要丢弃旧结果，尤其不能继续读取首页后续批次。
+    requestId++
+    void debouncedLoadProducts()
+  }
 
   const changePage = (page: number) => {
     if (page < 1 || page > totalPages.value) return
@@ -184,7 +216,7 @@ export function useProductList(options: UseProductListOptions = {}) {
     searchQuery.value = ''
     if (!syncQuery()) {
       currentPage.value = 1
-      debouncedLoadProducts()
+      scheduleLoad()
     }
   }
 
@@ -192,7 +224,7 @@ export function useProductList(options: UseProductListOptions = {}) {
     currentPage.value = 1
     // 关键词没变时 URL 不变，watch(route.query.q) 不会触发，需主动加载一次
     if (!syncQuery()) {
-      debouncedLoadProducts()
+      scheduleLoad()
     }
   }
 
@@ -219,6 +251,7 @@ export function useProductList(options: UseProductListOptions = {}) {
 
   /** 从 URL query.page 读取页码，非法值回落到 1 */
   const readPageFromQuery = (): number => {
+    if (options.completeHome && route.name === 'home' && !readKeywordFromQuery()) return 1
     const raw = route.query.page
     const parsed = parseInt(Array.isArray(raw) ? (raw[0] ?? '') : (raw ?? ''), 10)
     return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1
@@ -228,7 +261,7 @@ export function useProductList(options: UseProductListOptions = {}) {
     if (initializing) return
     currentPage.value = 1
     syncExpandedCategoryState()
-    debouncedLoadProducts()
+    scheduleLoad()
 
     if (selectedCategory.value) {
       const matched = categories.value.find((category) => category.id === selectedCategory.value)
@@ -270,12 +303,11 @@ export function useProductList(options: UseProductListOptions = {}) {
 
   // URL 里的 page / q 变化时（包括浏览器后退/前进）同步状态并加载
   watch(
-    () => [route.query.page, route.query.q] as const,
+    () => [route.query.page, route.query.q, route.name] as const,
     () => {
       if (initializing) return
       const page = readPageFromQuery()
       const keyword = readKeywordFromQuery()
-      if (page === appliedPage && keyword === appliedKeyword) return
       const keywordChanged = keyword !== appliedKeyword
       currentPage.value = page
       // 只在 URL 与输入框真正不一致时回写（后退/前进、外部链接）。
@@ -283,7 +315,8 @@ export function useProductList(options: UseProductListOptions = {}) {
       if (searchQuery.value.trim() !== keyword) {
         searchQuery.value = keyword
       }
-      debouncedLoadProducts()
+      if (page === appliedPage && keyword === appliedKeyword && completeHome.value === appliedCompleteHome) return
+      scheduleLoad()
       // 关键词变化时已回到第 1 页并重置列表，不需要额外滚动
       if (!keywordChanged) {
         window.scrollTo({ top: getScrollTop(), behavior: 'smooth' })
@@ -292,7 +325,9 @@ export function useProductList(options: UseProductListOptions = {}) {
   )
 
   const initialize = async () => {
+    const id = requestId
     await loadCategories()
+    if (id !== requestId) return
     if (syncSelectedCategoryFromRoute()) {
       syncExpandedCategoryState()
     }
@@ -302,16 +337,22 @@ export function useProductList(options: UseProductListOptions = {}) {
       searchQuery.value = keyword
     }
     currentPage.value = readPageFromQuery()
-    await loadProducts()
+    // 先消化 URL 恢复产生的监听，再允许用户在多批次加载期间切换分类和搜索。
+    await nextTick()
+    if (id !== requestId) return
     initializing = false
+    await loadProducts()
   }
 
   const cleanup = () => {
+    requestId++
     debouncedLoadProducts.cancel()
   }
 
   return {
     loading,
+    loadFailed,
+    completeHome,
     products,
     categories,
     selectedCategory,
