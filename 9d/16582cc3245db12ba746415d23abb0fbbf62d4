@@ -1,0 +1,27 @@
+frontend/user/src/templates/atelier/components/AtelierCatalog.vue
+  s_b0022b21502c84::t_73f1e715d33d85 135,190-198,360-362,378,384-391
+frontend/user/src/utils/homeCatalog.ts
+  s_b0022b21502c84::t_73f1e715d33d85 1-31
+frontend/user/src/composables/useProductList.ts
+  s_b0022b21502c84::t_73f1e715d33d85 1,5,10-11,31,45-49,132-133,135,141,143-151,163,179-180,183-186,200-204,219,227,254,264,306,318-319,328,330,340-342,344,348,354-355
+openspec/specs/storefront-customization/spec.md
+  s_b0022b21502c84::t_8aa03ed9a81096 84-98
+openspec/changes/archive/2026-12-15-complete-atelier-home-catalog/tasks.md
+  s_b0022b21502c84::t_8aa03ed9a81096 1-5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "development:1.5.9+local.20261123",
+  "base_commit_sha": "9d16582cc3245db12ba746415d23abb0fbbf62d4",
+  "prompts": {},
+  "sessions": {
+    "s_b0022b21502c84": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27901-b496-7921-b3fa-3b7d91e766cb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xiansuo.dai <xiansuo.dai@ly.com>"
+    }
+  }
+}
