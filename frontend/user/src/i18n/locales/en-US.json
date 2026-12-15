@@ -450,6 +450,7 @@
       "loginLogsIp": "IP",
       "loginLogsReason": "Reason",
       "loginLogsStatusMap": {
+        "pending": "Awaiting 2FA",
         "success": "Success",
         "failed": "Failed"
       },

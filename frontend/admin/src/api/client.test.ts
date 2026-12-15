@@ -80,3 +80,17 @@ describe('API error notification ownership', () => {
     expect(notifyError).not.toHaveBeenCalled()
   })
 })
+
+describe('分析接口的登录过期处理', () => {
+  it('异常登录查询需要重新登录，登录验证本身不触发重定向', async () => {
+    const location = { href: '/login-risks' }
+    vi.stubGlobal('window', { location, performance: window.performance })
+    vi.stubGlobal('fetch', vi.fn(async () => failedResponse(200, 401)))
+    localStorage.setItem('admin_token', 'test')
+    await expect(api.post('/admin/login/verify-2fa', {})).rejects.toThrow()
+    expect(location.href).toBe('/login-risks')
+    await expect(adminAPI.getLoginRisks()).rejects.toThrow()
+    expect(localStorage.getItem('admin_token')).toBeNull()
+    expect(location.href).toBe('/login')
+  })
+})

@@ -190,7 +190,7 @@ func (h *UserLoginHandler) UserLogin(c *gin.Context) {
 	}
 
 	if res.RequiresTOTP {
-		h.recordLogin(c, res.User.Email, res.User.ID, constants.LoginLogStatusSuccess, constants.LoginLogPasswordOK2FAPending, constants.LoginLogSourceWeb)
+		h.recordLogin(c, res.User.Email, res.User.ID, constants.LoginLogStatusPending, "", constants.LoginLogSourceWeb)
 		response.Success(c, gin.H{
 			"requires_totp":        true,
 			"challenge_token":      res.ChallengeToken,
@@ -294,6 +294,7 @@ func (h *UserInviteHandler) CompleteInviteRegistration(c *gin.Context) {
 		return
 	}
 	if res.RequiresTOTP {
+		recordLoginEvent(h.recorder, c, res.User.Email, res.User.ID, constants.LoginLogStatusPending, "", constants.LoginLogSourceWeb)
 		response.Success(c, gin.H{
 			"requires_totp":        true,
 			"challenge_token":      res.ChallengeToken,

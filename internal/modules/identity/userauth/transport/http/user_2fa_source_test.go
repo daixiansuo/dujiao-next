@@ -81,9 +81,9 @@ func (r *sourceTestLoginRecorder) Record(_ string, _ uint, status, _, source, _,
 	r.records = append(r.records, sourceTestLoginRecord{source: source, status: status})
 }
 
-func TestVerifyUser2FAPreservesExternalLoginSource(t *testing.T) {
+func TestVerifyUser2FAPreservesLoginSource(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, source := range []string{constants.LoginLogSourceGoogle, constants.LoginLogSourceTelegram} {
+	for _, source := range []string{constants.LoginLogSourceWeb, constants.LoginLogSourceGoogle, constants.LoginLogSourceTelegram} {
 		t.Run(source, func(t *testing.T) {
 			loginRecorder := &sourceTestLoginRecorder{}
 			handler := NewUser2FAHandler(
@@ -111,6 +111,64 @@ func TestVerifyUser2FAPreservesExternalLoginSource(t *testing.T) {
 			}
 			if loginRecorder.records[0].status != constants.LoginLogStatusSuccess {
 				t.Fatalf("login status = %q", loginRecorder.records[0].status)
+			}
+		})
+	}
+}
+
+type pendingLoginService struct {
+	UserLoginAuth
+	UserTelegramOIDCService
+	result *AuthLoginResult
+}
+
+func (s pendingLoginService) LoginStep1(context.Context, string, string, bool) (*AuthLoginResult, error) {
+	return s.result, nil
+}
+
+func (s pendingLoginService) LoginWithTelegramOIDC(context.Context, string, string) (*AuthLoginResult, error) {
+	return s.result, nil
+}
+
+func (s pendingLoginService) CompleteInviteRegistration(context.Context, string, string) (*AuthLoginResult, error) {
+	return s.result, nil
+}
+
+func TestUser2FAChallengeOnlyRecordsPending(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service := pendingLoginService{result: &AuthLoginResult{
+		User:           &userdomain.User{ID: 42, Email: "buyer@example.com"},
+		RequiresTOTP:   true,
+		ChallengeToken: "challenge",
+	}}
+	for _, tt := range []struct {
+		name, source, body string
+		login              func(*gin.Context, LoginRecorder)
+	}{
+		{"web", constants.LoginLogSourceWeb, `{"email":"buyer@example.com","password":"test"}`, func(c *gin.Context, r LoginRecorder) {
+			(&UserLoginHandler{auth: service, recorder: r}).UserLogin(c)
+		}},
+		{"google", constants.LoginLogSourceGoogle, "", func(c *gin.Context, r LoginRecorder) {
+			(&UserGoogleHandler{recorder: r}).respondGoogleLoginResult(c, service.result)
+		}},
+		{"telegram", constants.LoginLogSourceTelegram, "", func(c *gin.Context, r LoginRecorder) {
+			respondTelegramLoginSuccess(c, &UserTelegramHandler{recorder: r}, service.result)
+		}},
+		{"telegram_oidc", constants.LoginLogSourceTelegram, `{"code":"test","state":"test"}`, func(c *gin.Context, r LoginRecorder) {
+			NewUserTelegramOIDCHandler(service, r).TelegramOIDCLoginCallback(c)
+		}},
+		{"invite", constants.LoginLogSourceWeb, `{"invite_ticket":"test","invite_code":"test"}`, func(c *gin.Context, r LoginRecorder) {
+			NewUserInviteHandler(service, r).CompleteInviteRegistration(c)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := &sourceTestLoginRecorder{}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(tt.body))
+			tt.login(c, logs)
+			want := sourceTestLoginRecord{source: tt.source, status: constants.LoginLogStatusPending}
+			if len(logs.records) != 1 || logs.records[0] != want {
+				t.Fatalf("login records = %+v, want only %+v", logs.records, want)
 			}
 		})
 	}

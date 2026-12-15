@@ -450,6 +450,7 @@
       "loginLogsIp": "IP",
       "loginLogsReason": "原因",
       "loginLogsStatusMap": {
+        "pending": "等待兩步驟驗證",
         "success": "成功",
         "failed": "失敗"
       },

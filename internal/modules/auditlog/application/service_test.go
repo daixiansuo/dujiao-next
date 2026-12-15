@@ -74,6 +74,27 @@ func TestUserLoginServiceRecordPreservesNormalizationContract(t *testing.T) {
 	}
 }
 
+func TestUserLoginServiceRecord2FAStatuses(t *testing.T) {
+	for _, tt := range []struct {
+		input, status, reason string
+	}{
+		{" PENDING ", constants.LoginLogStatusPending, ""},
+		{"success", constants.LoginLogStatusSuccess, ""},
+		{"failed", constants.LoginLogStatusFailed, constants.LoginLogFailReasonInvalidTOTPCode},
+	} {
+		t.Run(tt.status, func(t *testing.T) {
+			repo := &userLoginRepositoryStub{}
+			err := NewUserLoginService(repo).Record(UserLoginRecord{Status: tt.input, FailReason: " INVALID_TOTP_CODE "})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := repo.created; got == nil || got.Status != tt.status || got.FailReason != tt.reason {
+				t.Fatalf("unexpected login record: %+v", got)
+			}
+		})
+	}
+}
+
 func TestAuthzServiceRecordValidatesAndNormalizes(t *testing.T) {
 	repo := &authzRepositoryStub{}
 	service := NewAuthzService(repo)

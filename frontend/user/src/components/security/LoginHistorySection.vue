@@ -55,8 +55,10 @@ const loginStatusLabel = (status?: string) => {
   return t(`personalCenter.security.loginLogsStatusMap.${normalized}`)
 }
 
-const loginStatusVariant = (status?: string): 'success' | 'destructive' => {
-  return (status || '').trim() === 'success' ? 'success' : 'destructive'
+const loginStatusVariant = (status?: string): 'success' | 'info' | 'destructive' => {
+  const normalized = status?.trim()
+  if (normalized === 'pending') return 'info'
+  return normalized === 'success' ? 'success' : 'destructive'
 }
 
 const loginReasonLabel = (reason?: string) => {

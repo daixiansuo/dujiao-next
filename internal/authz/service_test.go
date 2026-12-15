@@ -316,3 +316,24 @@ func TestImmutableBuiltinRoleRejectsPolicyMutationAndDeletion(t *testing.T) {
 		t.Fatal("rejected policy revoke must preserve builtin policy")
 	}
 }
+
+func TestUserAnalysisPermissionsAreIndependent(t *testing.T) {
+	svc := setupAuthzServiceTest(t)
+	paths := []string{"/admin/user-login-logs", "/admin/customer-activity", "/admin/login-risks"}
+	for i, granted := range paths {
+		id := uint(i + 1)
+		role := "audit_view_" + strings.TrimPrefix(granted, "/admin/")
+		if err := svc.GrantRolePolicy(role, granted, "GET"); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.SetAdminRoles(id, []string{role}); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			allowed, err := svc.EnforceAdmin(id, "/api/v1"+path, "GET")
+			if err != nil || allowed != (path == granted) {
+				t.Fatalf("role=%s path=%s allowed=%v err=%v", role, path, allowed, err)
+			}
+		}
+	}
+}

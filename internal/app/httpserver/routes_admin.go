@@ -10,6 +10,7 @@ import (
 	affiliatetransport "github.com/dujiao-next/internal/modules/affiliate/transport/http"
 	apicredentialtransport "github.com/dujiao-next/internal/modules/apicredential/transport/http"
 	auditlogtransport "github.com/dujiao-next/internal/modules/auditlog/transport/http"
+	analyticstransport "github.com/dujiao-next/internal/modules/auditlog/transport/http/analytics"
 	backuphttp "github.com/dujiao-next/internal/modules/backup/transport/http"
 	cardsecrettransport "github.com/dujiao-next/internal/modules/cardsecret/transport/http"
 	categoryhttp "github.com/dujiao-next/internal/modules/catalog/category/transport/http"
@@ -149,6 +150,7 @@ func registerAdminRoutes(
 	// 权限管理
 	adminauthztransport.RegisterAdminRoutes(authorized, adminAuthzHandler)
 	adminapitokentransport.RegisterAdminRoutes(authorized, adminapitokenbootstrap.NewHandler(c))
+	analyticstransport.RegisterAdminRoutes(authorized, c.UserAnalyticsService)
 	auditlogtransport.RegisterAdminRoutes(authorized, adminAuditLogHandler)
 	authorized.GET("/authz/permissions/catalog", func(ctx *gin.Context) {
 		response.Success(ctx, buildAdminPermissionCatalog(engine))

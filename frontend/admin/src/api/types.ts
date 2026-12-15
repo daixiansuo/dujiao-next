@@ -591,6 +591,7 @@ export interface AdminUserLoginLog {
   email: string
   client_ip: string
   user_agent: string
+  request_id?: string
   login_source?: string
   status: string
   fail_reason?: string

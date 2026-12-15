@@ -148,7 +148,7 @@ func (h *UserTelegramOIDCHandler) TelegramOIDCLoginCallback(c *gin.Context) {
 		return
 	}
 	if res.RequiresTOTP {
-		h.recordLogin(c, res.User.Email, res.User.ID, constants.LoginLogStatusSuccess, constants.LoginLogPasswordOK2FAPending, constants.LoginLogSourceTelegram)
+		h.recordLogin(c, res.User.Email, res.User.ID, constants.LoginLogStatusPending, "", constants.LoginLogSourceTelegram)
 		response.Success(c, gin.H{
 			"requires_totp":        true,
 			"challenge_token":      res.ChallengeToken,

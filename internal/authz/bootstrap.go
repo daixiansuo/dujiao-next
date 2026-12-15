@@ -121,7 +121,9 @@ func BuiltinRoleSeeds() []RoleSeed {
 				{Object: "/admin/users/:id/member-level", Action: "PUT"},
 				{Object: "/admin/users/:id/oauth/telegram", Action: "DELETE"},
 				{Object: "/admin/users/:id/oauth/google", Action: "DELETE"},
-				{Object: "/admin/users/:id/2fa", Action: "DELETE"}, // 客服协助用户重置丢失 TOTP+恢复码 的 2FA
+				{Object: "/admin/users/:id/2fa", Action: "DELETE"},  // 客服协助用户重置丢失 TOTP+恢复码 的 2FA
+				{Object: "/admin/customer-activity", Action: "GET"}, // 含用户订单及净消费统计
+				{Object: "/admin/login-risks", Action: "GET"},
 				{Object: "/admin/user-login-logs", Action: "GET"},
 				{Object: "/admin/wallet/recharges", Action: "GET"},
 				{Object: "/admin/wallet/recharges/:id", Action: "GET"},

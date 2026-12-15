@@ -393,6 +393,7 @@
       "loginLogsIp": "IP",
       "loginLogsReason": "原因",
       "loginLogsStatusMap": {
+        "pending": "等待两步验证",
         "success": "成功",
         "failed": "失败"
       },

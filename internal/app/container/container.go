@@ -8,6 +8,7 @@ import (
 	apicredentialapp "github.com/dujiao-next/internal/modules/apicredential/application"
 	apicredentialcontract "github.com/dujiao-next/internal/modules/apicredential/contract"
 	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
+	analyticsapp "github.com/dujiao-next/internal/modules/auditlog/application/analytics"
 	auditlogcontract "github.com/dujiao-next/internal/modules/auditlog/contract"
 	backupapp "github.com/dujiao-next/internal/modules/backup/application"
 	captchaapp "github.com/dujiao-next/internal/modules/captcha/application"
@@ -114,6 +115,7 @@ type Container struct {
 	WalletRepo             *walletgormstore.Store
 	CategoryRepo           categorycontract.Repository
 	SettingRepo            settingscontract.Store
+	UserAnalyticsRepo      analyticsapp.Store
 	UserLoginLogRepo       auditlogcontract.UserLoginRepository
 	AuthzAuditLogRepo      auditlogcontract.AuthzRepository
 	NotificationLogRepo    *notificationgormstore.LogStore
@@ -169,6 +171,7 @@ type Container struct {
 	PaymentService                *paymentapp.PaymentService
 	CardSecretService             *cardsecretapp.Service
 	GiftCardService               *giftcardapp.Service
+	UserAnalyticsService          *analyticsapp.Service
 	UserLoginLogService           *auditlogapp.UserLoginService
 	AuthzAuditService             *auditlogapp.AuthzService
 	AdminLoginLogService          *auditlogapp.AdminLoginService

@@ -293,6 +293,7 @@ const (
 
 // 登录日志状态常量
 const (
+	LoginLogStatusPending = "pending" // 首步认证通过，等待两步验证
 	LoginLogStatusSuccess = "success"
 	LoginLogStatusFailed  = "failed"
 )
@@ -319,8 +320,6 @@ const (
 	LoginLogFailReasonInvalidRecoveryCode  = "invalid_recovery_code"
 	LoginLogFailReasonChallengeInvalid     = "challenge_invalid"
 	LoginLogFailReasonTooManyAttempts      = "too_many_attempts"
-	// LoginLogPasswordOK2FAPending 第一步密码通过，等待 TOTP 验证
-	LoginLogPasswordOK2FAPending = "password_ok_2fa_pending"
 )
 
 // 登录日志来源常量

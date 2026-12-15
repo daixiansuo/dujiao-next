@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { useDebounceFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
@@ -12,7 +12,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import TableSkeleton from '@/components/TableSkeleton.vue'
 import ListPagination from '@/components/ListPagination.vue'
 import { useListRefresh, type ListFetchOptions } from '@/composables/useListRefresh'
-import { formatDate, toRFC3339 } from '@/utils/format'
+import { useRoute, useRouter } from 'vue-router'
+import { useAdminAuthStore } from '@/stores/auth'
+import { loginLogFilters, logTimeParam } from '@/utils/loginLogFilters'
+import { formatDate } from '@/utils/format'
 import { adminUrl } from '@/utils/adminBase'
 
 const { t } = useI18n()
@@ -25,15 +28,11 @@ const pagination = ref({
   total: 0,
   total_page: 1,
 })
-const filters = reactive({
-  userId: '',
-  email: '',
-  clientIp: '',
-  status: '__all__',
-  failReason: '__all__',
-  createdFrom: '',
-  createdTo: '',
-})
+const route = useRoute()
+const router = useRouter()
+const authStore = useAdminAuthStore()
+const filters = reactive(loginLogFilters(route.query))
+let requestId = 0
 
 const normalizeFilterValue = (value: string) => (value === '__all__' ? '' : value)
 
@@ -47,10 +46,21 @@ const failReasonOptions = [
   'invalid_credentials',
   'email_not_verified',
   'user_disabled',
+  'telegram_invalid',
+  'telegram_expired',
+  'telegram_replayed',
+  'telegram_config_invalid',
+  'google_invalid',
+  'google_config_invalid',
+  'invalid_totp_code',
+  'invalid_recovery_code',
+  'challenge_invalid',
+  'too_many_attempts',
   'internal_error',
 ]
 
 const fetchLogs = async (page = 1, options: ListFetchOptions = {}) => {
+  const id = ++requestId
   if (!options.preserveRows) loading.value = true
   try {
     const response = await adminAPI.getUserLoginLogs({
@@ -61,15 +71,16 @@ const fetchLogs = async (page = 1, options: ListFetchOptions = {}) => {
       client_ip: filters.clientIp || undefined,
       status: normalizeFilterValue(filters.status) || undefined,
       fail_reason: normalizeFilterValue(filters.failReason) || undefined,
-      created_from: toRFC3339(filters.createdFrom),
-      created_to: toRFC3339(filters.createdTo),
+      created_from: logTimeParam(filters.createdFrom, route.query.created_from),
+      created_to: logTimeParam(filters.createdTo, route.query.created_to),
     })
+    if (id !== requestId) return
     logs.value = response.data.data || []
     pagination.value = response.data.pagination || pagination.value
   } catch {
-    if (!options.preserveRows) logs.value = []
+    if (id === requestId && !options.preserveRows) logs.value = []
   } finally {
-    if (!options.preserveRows) loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -100,6 +111,7 @@ const userDetailLink = (userId: number) => adminUrl(`/users/${userId}`)
 const statusLabel = (status: string) => t(`admin.userLoginLogs.status.${status || 'failed'}`)
 
 const statusClass = (status: string) => {
+  if (status === 'pending') return 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
   if (status === 'success') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
   return 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300'
 }
@@ -112,9 +124,17 @@ const failReasonLabel = (reason?: string) => {
   return translated === key ? normalized : translated
 }
 
-onMounted(() => {
+watch(() => route.query, query => {
+  if (route.name !== 'user-login-logs') return
+  Object.assign(filters, loginLogFilters(query))
   fetchLogs()
-})
+}, { immediate: true })
+
+const resetFilters = () => {
+  if (Object.keys(route.query).length) return router.replace({ path: route.path, query: {} })
+  Object.assign(filters, loginLogFilters({}))
+  fetchLogs()
+}
 </script>
 
 <template>
@@ -158,6 +178,7 @@ onMounted(() => {
             <SelectContent>
               <SelectItem value="__all__">{{ t('admin.userLoginLogs.filterStatusAll') }}</SelectItem>
               <SelectItem value="success">{{ t('admin.userLoginLogs.status.success') }}</SelectItem>
+              <SelectItem value="pending">{{ t('admin.userLoginLogs.status.pending') }}</SelectItem>
               <SelectItem value="failed">{{ t('admin.userLoginLogs.status.failed') }}</SelectItem>
             </SelectContent>
           </Select>
@@ -180,6 +201,7 @@ onMounted(() => {
           <Input
             v-model="filters.createdFrom"
             type="datetime-local"
+            step="0.001"
             class="h-9 w-full md:w-auto"
             @update:modelValue="handleSearch"
           />
@@ -187,11 +209,13 @@ onMounted(() => {
           <Input
             v-model="filters.createdTo"
             type="datetime-local"
+            step="0.001"
             class="h-9 w-full md:w-auto"
             @update:modelValue="handleSearch"
           />
         </div>
         <div class="hidden flex-1 sm:block"></div>
+        <Button size="sm" variant="outline" class="w-full sm:w-auto" @click="resetFilters">{{ t('admin.common.reset') }}</Button>
         <Button size="sm" variant="outline" class="w-full sm:w-auto" :disabled="refreshing" @click="refresh">{{ t('admin.common.refresh') }}</Button>
       </div>
     </div>
@@ -223,10 +247,10 @@ onMounted(() => {
             <TableCell class="min-w-[100px] px-6 py-4 text-xs text-muted-foreground">
               <div>
                 {{ t('admin.userLoginLogs.userIdLabel') }}:
-                <a v-if="item.user_id" :href="userDetailLink(item.user_id)" target="_blank" rel="noopener" class="text-primary underline-offset-4 hover:underline">
+                <a v-if="item.user_id && authStore.hasPermission('GET:/admin/users/:id')" :href="userDetailLink(item.user_id)" target="_blank" rel="noopener" class="text-primary underline-offset-4 hover:underline">
                   #{{ item.user_id }}
                 </a>
-                <span v-else>-</span>
+                <span v-else>{{ item.user_id ? `#${item.user_id}` : '-' }}</span>
               </div>
               <div class="mt-1 break-all text-foreground">{{ item.email || '-' }}</div>
             </TableCell>
@@ -237,7 +261,14 @@ onMounted(() => {
             </TableCell>
             <TableCell class="min-w-[100px] px-6 py-4 text-xs text-muted-foreground">{{ failReasonLabel(item.fail_reason) }}</TableCell>
             <TableCell class="min-w-[100px] px-6 py-4 font-mono text-xs text-foreground break-all">{{ item.client_ip || '-' }}</TableCell>
-            <TableCell class="min-w-[100px] px-6 py-4 text-xs text-muted-foreground break-words">{{ item.login_source || '-' }}</TableCell>
+            <TableCell class="min-w-[100px] px-6 py-4 text-xs text-muted-foreground break-words">
+              {{ item.login_source || '-' }}
+              <details v-if="item.user_agent || item.request_id" class="mt-1 max-w-72 break-all">
+                <summary class="cursor-pointer text-primary">{{ t('admin.userLoginLogs.table.details') }}</summary>
+                <div v-if="item.user_agent">{{ t('admin.userLoginLogs.table.userAgent') }}: {{ item.user_agent }}</div>
+                <div v-if="item.request_id">{{ t('admin.userLoginLogs.table.requestId') }}: {{ item.request_id }}</div>
+              </details>
+            </TableCell>
             <TableCell class="min-w-[100px] px-6 py-4 text-xs text-muted-foreground">{{ formatDate(item.created_at) }}</TableCell>
           </TableRow>
         </TableBody>

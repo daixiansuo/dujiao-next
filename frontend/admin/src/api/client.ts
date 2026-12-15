@@ -26,7 +26,7 @@ const redirectToLogin = () => {
   window.location.href = adminUrl('/login')
 }
 
-const isLoginEndpoint = (url: string) => /\/admin\/login\b/.test(url)
+const isLoginEndpoint = (url: string) => /\/admin\/login(?:\/|$)/.test(url)
 
 export interface RequestOptions {
   // 由调用页面组合完整业务提示时关闭通用 toast，错误仍然向上传递。

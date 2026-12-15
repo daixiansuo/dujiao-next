@@ -44,15 +44,16 @@ func (s *UserLoginService) Record(input UserLoginRecord) error {
 	}
 
 	status := strings.ToLower(strings.TrimSpace(input.Status))
-	if status != constants.LoginLogStatusSuccess {
-		status = constants.LoginLogStatusFailed
-	}
-
 	failReason := strings.ToLower(strings.TrimSpace(input.FailReason))
-	if status == constants.LoginLogStatusSuccess {
+	switch status {
+	case constants.LoginLogStatusSuccess, constants.LoginLogStatusPending:
+		// 等待两步验证是独立的中间状态，与成功一样不带失败原因。
 		failReason = ""
-	} else if failReason == "" {
-		failReason = constants.LoginLogFailReasonInternalError
+	default:
+		status = constants.LoginLogStatusFailed
+		if failReason == "" {
+			failReason = constants.LoginLogFailReasonInternalError
+		}
 	}
 
 	source := strings.ToLower(strings.TrimSpace(input.LoginSource))

@@ -222,7 +222,7 @@ func (h *UserGoogleHandler) respondGoogleLoginResult(c *gin.Context, result *Aut
 		return
 	}
 	if result.RequiresTOTP {
-		h.recordLogin(c, result.User.Email, result.User.ID, constants.LoginLogStatusSuccess, constants.LoginLogPasswordOK2FAPending)
+		h.recordLogin(c, result.User.Email, result.User.ID, constants.LoginLogStatusPending, "")
 		response.Success(c, gin.H{
 			"requires_totp":        true,
 			"challenge_token":      result.ChallengeToken,

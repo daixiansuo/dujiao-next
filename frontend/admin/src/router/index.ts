@@ -121,6 +121,18 @@ const routes = [
         meta: { permission: 'GET:/admin/users' },
       },
       {
+        path: 'customer-activity',
+        name: 'customer-activity',
+        component: () => import('@/views/admin/CustomerActivity.vue'),
+        meta: { permission: 'GET:/admin/customer-activity' },
+      },
+      {
+        path: 'login-risks',
+        name: 'login-risks',
+        component: () => import('@/views/admin/LoginRisks.vue'),
+        meta: { permission: 'GET:/admin/login-risks' },
+      },
+      {
         path: 'user-login-logs',
         name: 'user-login-logs',
         component: () => import('@/views/admin/UserLoginLogs.vue'),
