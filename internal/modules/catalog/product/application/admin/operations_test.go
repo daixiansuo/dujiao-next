@@ -16,7 +16,6 @@ func TestAdminServiceDeleteStopsBeforeTransactionWhenStockExists(t *testing.T) {
 	service := NewAdminService(Options{
 		Products:     &productRepositoryStub{product: &productdomain.Product{ID: 7}},
 		CardSecrets:  stockRepositoryStub{available: 1},
-		Orders:       orderRepositoryStub{},
 		Transactions: transactions,
 	})
 
@@ -44,7 +43,6 @@ func TestAdminServiceDeleteUsesAllCascadePorts(t *testing.T) {
 	service := NewAdminService(Options{
 		Products:     &productRepositoryStub{product: &productdomain.Product{ID: 9}},
 		CardSecrets:  stockRepositoryStub{},
-		Orders:       orderRepositoryStub{},
 		Transactions: transactions,
 	})
 
@@ -173,14 +171,6 @@ func (repository stockRepositoryStub) CountAvailable(uint, uint) (int64, error) 
 
 func (repository stockRepositoryStub) CountReserved(uint, uint) (int64, error) {
 	return repository.reserved, nil
-}
-
-type orderRepositoryStub struct {
-	blocked bool
-}
-
-func (repository orderRepositoryStub) HasBlockingOrdersForProduct(uint) (bool, error) {
-	return repository.blocked, nil
 }
 
 type unitOfWorkStub struct {

@@ -55,10 +55,6 @@ type MappingStore interface {
 	BindTx(tx *gorm.DB) mappingcontract.MappingRepository
 }
 
-type OrderReader interface {
-	HasBlockingOrdersForProduct(productID uint) (bool, error)
-}
-
 // Dependencies 是 Product 三组应用用例的装配依赖。
 type Dependencies struct {
 	Products          ProductStore
@@ -70,7 +66,6 @@ type Dependencies struct {
 	UserPrices        memberLevelPriceCleaner
 	Carts             *cartgormstore.Store
 	ProductMappings   MappingStore
-	Orders            OrderReader
 	PaymentChannels   paymentcontract.ChannelStore
 }
 
@@ -208,7 +203,6 @@ func New(dependencies Dependencies) Services {
 		Products:     dependencies.Products,
 		Categories:   dependencies.Categories,
 		CardSecrets:  dependencies.CardSecrets,
-		Orders:       dependencies.Orders,
 		Transactions: newProductAdminUnitOfWork(dependencies.Products, dependencies.SKUs, dependencies.CardSecrets, dependencies.CardSecretBatches, dependencies.MemberLevelPrices, dependencies.UserPrices, dependencies.Carts, dependencies.ProductMappings),
 	})
 	write := productwrite.NewWriteService(productwrite.Options{

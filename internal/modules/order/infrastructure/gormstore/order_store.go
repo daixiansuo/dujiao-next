@@ -779,29 +779,6 @@ func (r *Store) SumPendingGuestQuantityByRiskIP(riskIP string, productIDs []uint
 	return result, nil
 }
 
-// HasBlockingOrdersForProduct 按商品明细所属订单判断，避免同一父单中其他商品的状态影响删除。
-func (r *Store) HasBlockingOrdersForProduct(productID uint) (bool, error) {
-	if productID == 0 {
-		return false, errors.New("invalid product id")
-	}
-	// 仅放行明确不再需要履约的状态。部分退款可能发生在交付前。
-	finished := []string{
-		constants.OrderStatusDelivered, constants.OrderStatusCompleted,
-		constants.OrderStatusRefunded, constants.OrderStatusCanceled,
-	}
-	// 取消后收到成功付款仍可能人工恢复履约。拆单时支付记录挂在父单上。
-	var found int
-	err := r.db.Table("order_items AS oi").Select("1").
-		Joins("JOIN orders AS o ON o.id = oi.order_id AND o.deleted_at IS NULL").
-		Where("oi.product_id = ? AND oi.deleted_at IS NULL", productID).
-		Where(`(o.status NOT IN ? OR (o.status = ? AND EXISTS (
-			SELECT 1 FROM payments p WHERE p.order_id = COALESCE(o.parent_id, o.id)
-			AND p.deleted_at IS NULL AND p.status = ?
-		)))`, finished, constants.OrderStatusCanceled, constants.PaymentStatusSuccess).
-		Limit(1).Scan(&found).Error
-	return found != 0, err
-}
-
 // UpdateFields 通用字段更新(供事务内/外使用,无 status 校验逻辑)。
 // 配合 WithTx 使用以保证事务内写操作走 repo 层,不破坏 service-repo 分层。
 func (r *Store) UpdateFields(id uint, updates map[string]interface{}) error {

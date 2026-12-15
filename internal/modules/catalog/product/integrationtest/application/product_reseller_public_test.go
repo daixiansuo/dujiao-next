@@ -10,7 +10,6 @@ import (
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
-	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
 
 	resellergormstore "github.com/dujiao-next/internal/modules/reseller/infrastructure/gormstore"
 
@@ -85,7 +84,6 @@ func newProductServiceForResellerPublicTest(t *testing.T) (catalogproductbootstr
 		UserPrices:        memberlevelgormstore.NewUserPriceStore(db),
 		Carts:             cartgormstore.New(db),
 		ProductMappings:   mappinggormstore.NewMappingStore(db),
-		Orders:            ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes"),
 		PaymentChannels:   paymentgormstore.NewChannelStore(db),
 	})
 	return svc, resellergormstore.New(db), db

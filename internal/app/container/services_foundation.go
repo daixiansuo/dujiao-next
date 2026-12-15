@@ -136,7 +136,6 @@ func (c *Container) initIdentityAndCatalogServices() {
 		UserPrices:        c.UserProductPriceRepo,
 		Carts:             c.CartRepo,
 		ProductMappings:   c.ProductMappingRepo,
-		Orders:            c.OrderStore,
 		PaymentChannels:   c.PaymentChannelStore,
 	})
 	c.ProductReadService = productServices.Read

@@ -194,40 +194,37 @@ func TestProductServiceDeleteCascade(t *testing.T) {
 	}
 }
 
-func TestProductDeleteOrderProtection(t *testing.T) {
-	for _, tc := range []struct {
-		status  string
-		wantErr error
-	}{
-		{constants.OrderStatusDelivered, nil},
-		{constants.OrderStatusCompleted, nil},
-		{constants.OrderStatusRefunded, nil},
-		{constants.OrderStatusCanceled, nil},
-		{constants.OrderStatusPendingPayment, productcontract.ErrProductHasOrderRecord},
-		{constants.OrderStatusPaid, productcontract.ErrProductHasOrderRecord},
-		{constants.OrderStatusFulfilling, productcontract.ErrProductHasOrderRecord},
-		{constants.OrderStatusPartiallyDelivered, productcontract.ErrProductHasOrderRecord},
-		{constants.OrderStatusPartiallyRefunded, productcontract.ErrProductHasOrderRecord},
-		{"unknown", productcontract.ErrProductHasOrderRecord},
+func TestProductDeletePreservesOrdersRegardlessOfStatus(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	if err := db.AutoMigrate(&fulfillmentdomain.Fulfillment{}); err != nil {
+		t.Fatal(err)
+	}
+	product := productdomain.Product{Slug: "inactive", TitleJSON: jsonmap.JSON{"zh-CN": "已下架"}, FulfillmentType: constants.FulfillmentTypeUpstream, IsMapped: true}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatal(err)
+	}
+	orders := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	var originals []orderdomain.Order
+	for _, status := range []string{
+		constants.OrderStatusPendingPayment, constants.OrderStatusPaid, constants.OrderStatusFulfilling,
+		constants.OrderStatusPartiallyDelivered, constants.OrderStatusPartiallyRefunded,
+		constants.OrderStatusDelivered, constants.OrderStatusCompleted, constants.OrderStatusRefunded,
+		constants.OrderStatusCanceled, "unknown",
 	} {
-		t.Run(tc.status, func(t *testing.T) {
-			svc, db := newProductServiceForTest(t)
-			product := productdomain.Product{Slug: "inactive", TitleJSON: jsonmap.JSON{"zh-CN": "已下架"}, FulfillmentType: constants.FulfillmentTypeUpstream, IsMapped: true}
-			if err := db.Create(&product).Error; err != nil {
-				t.Fatal(err)
-			}
-			orders := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
-			// 同一商品已有历史订单时，任何一条未完结明细都应继续拦截删除。
-			for i, status := range []string{constants.OrderStatusCompleted, tc.status} {
-				order := orderdomain.Order{OrderNo: "test-" + strconv.Itoa(i), Status: status}
-				if err := orders.Create(&order, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); !errors.Is(err, tc.wantErr) {
-				t.Fatalf("delete error = %v, want %v", err, tc.wantErr)
-			}
-		})
+		order := orderdomain.Order{OrderNo: "test-" + status, Status: status}
+		if err := orders.Create(&order, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
+			t.Fatal(err)
+		}
+		originals = append(originals, order)
+	}
+	if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); err != nil {
+		t.Fatal(err)
+	}
+	for _, original := range originals {
+		got, err := orders.GetByID(original.ID)
+		if err != nil || got == nil || got.Status != original.Status || len(got.Items) != 1 || got.Items[0].ProductID != product.ID || got.Items[0].TitleJSON["zh-CN"] != "已下架" {
+			t.Fatalf("order or snapshot changed after deletion: status=%s, err=%v", original.Status, err)
+		}
 	}
 }
 
@@ -246,11 +243,17 @@ func TestProductDeleteCanceledOrderWithLatePayment(t *testing.T) {
 	if err := orders.Create(&child, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Create(&paymentdomain.Payment{OrderID: parent.ID, Status: constants.PaymentStatusSuccess, ExceptionCode: constants.PaymentExceptionClosedOrderSucceeded}).Error; err != nil {
+	payments := paymentgormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	payment := paymentdomain.Payment{OrderID: parent.ID, Status: constants.PaymentStatusSuccess, ExceptionCode: constants.PaymentExceptionClosedOrderSucceeded}
+	if err := payments.Create(&payment); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); !errors.Is(err, productcontract.ErrProductHasOrderRecord) {
-		t.Fatalf("expected late payment to block deletion, got %v", err)
+	if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := payments.GetByID(payment.ID)
+	if err != nil || got == nil || got.OrderID != parent.ID || got.Status != payment.Status || got.ExceptionCode != payment.ExceptionCode {
+		t.Fatalf("late payment changed after product deletion: %v", err)
 	}
 }
 
@@ -322,7 +325,6 @@ func TestProductServiceDeleteRollsBackCascadeWhenProductDeleteFails(t *testing.T
 		UserPrices:        memberlevelgormstore.NewUserPriceStore(db),
 		Carts:             cartgormstore.New(db),
 		ProductMappings:   mappinggormstore.NewMappingStore(db),
-		Orders:            ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes"),
 		PaymentChannels:   paymentgormstore.NewChannelStore(db),
 	})
 

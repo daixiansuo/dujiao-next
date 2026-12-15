@@ -1,6 +1,7 @@
 package integrationtest
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -160,7 +161,6 @@ func setupAdminProductHandlerTest(t *testing.T) (*producthttp.AdminProductHandle
 			Products:    productStore,
 			Categories:  categoryStore,
 			CardSecrets: cardSecretStore,
-			Orders:      ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes"),
 			Transactions: &productAdminUoW{
 				products:          productStore,
 				productSKUs:       skuStore,
@@ -188,25 +188,39 @@ func setupAdminProductHandlerTest(t *testing.T) (*producthttp.AdminProductHandle
 	return h, db
 }
 
-func TestBatchDeleteProductsOnlyRemovesFinishedProducts(t *testing.T) {
+func TestBatchDeleteProductsOnlyBlocksCardStock(t *testing.T) {
 	h, db := setupAdminProductHandlerTest(t)
 	orders := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
 	var ids []uint
-	for _, status := range []string{constants.OrderStatusCompleted, constants.OrderStatusFulfilling} {
+	for _, tc := range []struct{ status, stock string }{
+		{constants.OrderStatusPaid, ""},
+		{constants.OrderStatusPartiallyRefunded, ""},
+		{constants.OrderStatusCompleted, cardsecretdomain.StatusAvailable},
+		{constants.OrderStatusFulfilling, cardsecretdomain.StatusReserved},
+	} {
+		status := tc.status
 		product := productdomain.Product{Slug: status, TitleJSON: jsonmap.JSON{"zh-CN": status}, FulfillmentType: constants.FulfillmentTypeUpstream}
 		if err := db.Create(&product).Error; err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, product.ID)
+		if tc.stock != "" {
+			if err := db.Create(&cardsecretdomain.Secret{ProductID: product.ID, Secret: "test-" + status, Status: tc.stock}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
 		order := orderdomain.Order{OrderNo: status, Status: status}
 		if err := orders.Create(&order, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	body := fmt.Sprintf(`{"ids":[%d,%d]}`, ids[0], ids[1])
+	body, err := json.Marshal(gin.H{"ids": ids})
+	if err != nil {
+		t.Fatal(err)
+	}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/products/batch-delete", strings.NewReader(body))
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/products/batch-delete", bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	h.BatchDeleteProducts(c)
 	var resp struct {
@@ -215,11 +229,11 @@ func TestBatchDeleteProductsOnlyRemovesFinishedProducts(t *testing.T) {
 			FailedIDs    []uint `json:"failed_ids"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Data.SuccessCount != 1 || !reflect.DeepEqual(resp.Data.FailedIDs, ids[1:]) {
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Data.SuccessCount != 2 || !reflect.DeepEqual(resp.Data.FailedIDs, ids[2:]) {
 		t.Fatalf("unexpected batch result: %s", w.Body.String())
 	}
 	var remaining []uint
-	if err := db.Model(&productdomain.Product{}).Where("deleted_at IS NULL").Pluck("id", &remaining).Error; err != nil || !reflect.DeepEqual(remaining, ids[1:]) {
+	if err := db.Model(&productdomain.Product{}).Where("deleted_at IS NULL").Order("id").Pluck("id", &remaining).Error; err != nil || !reflect.DeepEqual(remaining, ids[2:]) {
 		t.Fatalf("remaining products = %v, err = %v", remaining, err)
 	}
 }

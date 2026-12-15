@@ -20,7 +20,8 @@ type CardSecretStockRepository interface {
 	CountReserved(productID, skuID uint) (int64, error)
 }
 
-// OrderHistoryRepository 检查商品是否仍有关联订单需要履约。
+// OrderHistoryRepository 保留商品管理模块的订单历史查询契约。
+// Deprecated: 商品删除已与订单状态解耦，删除服务不再依赖此接口。
 type OrderHistoryRepository interface {
 	HasBlockingOrdersForProduct(productID uint) (bool, error)
 }
@@ -75,7 +76,6 @@ type Options struct {
 	Products     ProductRepository
 	Categories   CategoryRepository
 	CardSecrets  CardSecretStockRepository
-	Orders       OrderHistoryRepository
 	Transactions UnitOfWork
 }
 
@@ -84,7 +84,6 @@ type AdminService struct {
 	products     ProductRepository
 	categories   CategoryRepository
 	cardSecrets  CardSecretStockRepository
-	orders       OrderHistoryRepository
 	transactions UnitOfWork
 }
 
@@ -93,7 +92,6 @@ func NewAdminService(options Options) *AdminService {
 		products:     options.Products,
 		categories:   options.Categories,
 		cardSecrets:  options.CardSecrets,
-		orders:       options.Orders,
 		transactions: options.Transactions,
 	}
 }

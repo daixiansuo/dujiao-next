@@ -17,6 +17,5 @@ var (
 	ErrProductAffiliateRateInvalid  = errors.New("product affiliate rate invalid")
 	ErrProductSKUHasCardSecretStock = errors.New("product sku has card secret stock")
 	ErrProductHasStock              = errors.New("product has stock")
-	ErrProductHasOrderRecord        = errors.New("product has order record")
 	ErrResellerProductNotListed     = errors.New("reseller product not listed")
 )
