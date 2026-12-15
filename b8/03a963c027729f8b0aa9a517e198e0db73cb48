@@ -1,0 +1,138 @@
+internal/modules/auditlog/application/analytics/risk_test.go
+  s_b0022b21502c84::t_447de37f4517fe 1-171
+  s_b0022b21502c84::t_97306bfff6740b 172-187
+internal/authz/service_test.go
+  s_b0022b21502c84::t_e8a8b4abfacf0f 321-338
+  s_b0022b21502c84::t_aff88dcca21ade 319-320,339
+frontend/user/src/i18n/locales/zh-TW.json
+  s_b0022b21502c84::t_7affbde088c259 453
+internal/modules/auditlog/transport/http/analytics/handler.go
+  s_b0022b21502c84::t_1423966b8a32bc 65-72
+  s_b0022b21502c84::t_aff88dcca21ade 1-3,8,14-16,19-22,25-26,44-46,77
+  s_b0022b21502c84::t_e8a8b4abfacf0f 4-7,9-13,17-18,23-24,27-43,47-64,74-76
+internal/modules/auditlog/contract/analytics/query.go
+  s_b0022b21502c84::t_a9ee214cbdf24d 1-3,6-11,18,24
+  s_b0022b21502c84::t_e8a8b4abfacf0f 4-5,12-17
+internal/modules/auditlog/application/analytics/risk.go
+  s_b0022b21502c84::t_97306bfff6740b 86,115,124,126,135-137,142-150,159,165
+  s_b0022b21502c84::t_22b1201921204c 6,23-25,28-30,39-42,47,58-63,87-88,90,100-102,104-107,111-114,120,128-129,134,138-139,156,160-162,170-176,180-182,188,190-195,200-202,205,207-208,211,215-220
+  s_b0022b21502c84::t_192c5c5fd83acd 1-5,7-22,26-27,31-38,43-46,48-57,64-85,89,91-99,103,108-110,116-119,121-123,125,127,130-133,140-141,151-155,157-158,163-164,166-169,177-179,183-187,189,196-199,203-204,206,209-210,212-214,221
+internal/modules/auditlog/infrastructure/gormstore/analytics/customer.go
+  s_b0022b21502c84::t_4909a652e90ed2 81-82
+  s_b0022b21502c84::t_a4dec0c443032d 29-33,63
+  s_b0022b21502c84::t_3e950bd6261c92 1-28,34-62,64-80,83-112
+internal/modules/auditlog/infrastructure/gormstore/user_login_store_test.go
+  s_b0022b21502c84::t_6de182d6fba782 1-44
+frontend/admin/src/i18n/loginRisks.ts
+  s_b0022b21502c84::t_c7306d61527c2b 1-71
+internal/modules/identity/userauth/transport/http/user_google_handler.go
+  s_b0022b21502c84::t_7affbde088c259 225
+frontend/user/src/i18n/locales/en-US.json
+  s_b0022b21502c84::t_7affbde088c259 453
+internal/constants/constants.go
+  s_b0022b21502c84::t_7affbde088c259 296
+internal/modules/identity/userauth/transport/http/user_telegram_handler.go
+  s_b0022b21502c84::t_7affbde088c259 175
+frontend/user/src/i18n/locales/zh-CN.json
+  s_b0022b21502c84::t_7affbde088c259 396
+internal/modules/identity/userauth/transport/http/user_telegram_oidc_handler.go
+  s_b0022b21502c84::t_7affbde088c259 151
+internal/modules/auditlog/transport/http/analytics/handler_test.go
+  s_b0022b21502c84::t_aff88dcca21ade 1-3,14-15,57
+  s_b0022b21502c84::t_e8a8b4abfacf0f 4-13,16-56
+frontend/admin/src/api/client.test.ts
+  s_b0022b21502c84::t_fcacc3cb5bcf2e 87
+frontend/admin/src/views/admin/CustomerActivity.test.ts
+  s_b0022b21502c84::t_ef6cbde312834e 1-96
+frontend/admin/src/views/admin/UserLoginLogs.vue
+  s_b0022b21502c84::t_135e6a6b929e4c 2,15-18,31-35,49-58,63,74-75,77,81,83,114,127-129,131-137,181,204,212,218,250,253,264-271
+internal/app/httpserver/routes_admin.go
+  s_b0022b21502c84::t_e8a8b4abfacf0f 13
+  s_b0022b21502c84::t_a9ee214cbdf24d 153
+internal/modules/auditlog/infrastructure/gormstore/analytics/risk.go
+  s_b0022b21502c84::t_22b1201921204c 22-23
+  s_b0022b21502c84::t_094d5a1412122f 1-21,24-32
+frontend/user/src/components/security/LoginHistorySection.vue
+  s_b0022b21502c84::t_7affbde088c259 58-61
+internal/modules/auditlog/application/analytics/service.go
+  s_b0022b21502c84::t_e8a8b4abfacf0f 5-6,9,11
+  s_b0022b21502c84::t_a9ee214cbdf24d 1-4,7-8,10
+internal/authz/bootstrap.go
+  s_b0022b21502c84::t_a9ee214cbdf24d 125-126
+  s_b0022b21502c84::t_e8a8b4abfacf0f 124
+frontend/admin/src/api/types.ts
+  s_b0022b21502c84::t_7e3061c4245af5 594
+openspec/changes/archive/2026-12-15-add-user-analytics/tasks.md
+  s_b0022b21502c84::t_89740b9bf07655 1-7
+internal/modules/auditlog/infrastructure/gormstore/user_login_store.go
+  s_b0022b21502c84::t_1423966b8a32bc 4-5,48-73
+internal/modules/identity/userauth/transport/http/user_login_handler.go
+  s_b0022b21502c84::t_7affbde088c259 193,297
+openspec/specs/user-analytics/spec.md
+  s_b0022b21502c84::t_89740b9bf07655 1-42
+internal/modules/auditlog/infrastructure/gormstore/analytics/store.go
+  s_b0022b21502c84::t_a9ee214cbdf24d 1-5,7
+  s_b0022b21502c84::t_e8a8b4abfacf0f 6,8
+frontend/admin/src/views/admin/LoginRisks.vue
+  s_b0022b21502c84::t_fc3dada62b18ed 1-226
+frontend/admin/src/utils/loginLogFilters.ts
+  s_b0022b21502c84::t_d2d25de61697e0 3,24
+  s_b0022b21502c84::t_135e6a6b929e4c 1-2,4-23,25-30
+internal/modules/auditlog/domain/user_login.go
+  s_b0022b21502c84::t_1423966b8a32bc 6,11
+frontend/admin/src/i18n/customerActivity.ts
+  s_b0022b21502c84::t_10cf578ae22c5f 1-65
+internal/modules/auditlog/contract/analytics/risk.go
+  s_b0022b21502c84::t_094d5a1412122f 1-6,9,11-13,16,22-25,27-31,36-39,45,47
+  s_b0022b21502c84::t_22b1201921204c 7-8,10,14-15,17-21,26,32-35,40-44,46
+frontend/admin/src/views/admin/CustomerActivity.vue
+  s_b0022b21502c84::t_5959f873862373 1-250
+frontend/admin/src/router/index.ts
+  s_b0022b21502c84::t_7e3061c4245af5 123-134
+internal/app/container/container.go
+  s_b0022b21502c84::t_e8a8b4abfacf0f 11,118,174
+internal/modules/auditlog/application/user_login_service.go
+  s_b0022b21502c84::t_7affbde088c259 48-50,52-56
+internal/i18n/messages.go
+  s_b0022b21502c84::t_a9ee214cbdf24d 157,566,975
+internal/modules/auditlog/application/analytics/customer.go
+  s_b0022b21502c84::t_a4dec0c443032d 38-41,151-154
+  s_b0022b21502c84::t_4909a652e90ed2 1-37,42-150,155-158
+internal/modules/auditlog/contract/analytics/customer.go
+  s_b0022b21502c84::t_a227f70d32fbac 1-6,21-23,28-30,36
+  s_b0022b21502c84::t_4909a652e90ed2 7-20,24-27,31-35
+frontend/admin/src/layouts/AdminLayout.vue
+  s_b0022b21502c84::t_7e3061c4245af5 24-26,261-283
+internal/modules/auditlog/infrastructure/gormstore/analytics/risk_test.go
+  s_b0022b21502c84::t_98328e13cdc3c2 1-45
+internal/app/container/services_integration.go
+  s_b0022b21502c84::t_a9ee214cbdf24d 48
+  s_b0022b21502c84::t_e8a8b4abfacf0f 9
+internal/modules/auditlog/application/analytics/customer_test.go
+  s_b0022b21502c84::t_a4dec0c443032d 1-59
+frontend/admin/src/i18n/index.ts
+  s_b0022b21502c84::t_7e3061c4245af5 1-2,586-587,746-747,762,791-792,2528-2530,2535,2549-2558,5485-5486,5645-5646,5661,5690-5691,7427-7429,7434,7448-7457,10384-10385,10544-10545,10560,10589-10590,12326-12328,12333,12347-12356
+internal/app/container/repositories.go
+  s_b0022b21502c84::t_e8a8b4abfacf0f 9
+  s_b0022b21502c84::t_a9ee214cbdf24d 68
+internal/modules/auditlog/application/analytics/risk_rules.go
+  s_b0022b21502c84::t_97306bfff6740b 1-120
+frontend/admin/src/api/admin.ts
+  s_b0022b21502c84::t_7e3061c4245af5 486-487
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "development:1.5.9+local.20261123",
+  "base_commit_sha": "b803a963c027729f8b0aa9a517e198e0db73cb48",
+  "prompts": {},
+  "sessions": {
+    "s_b0022b21502c84": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27901-b496-7921-b3fa-3b7d91e766cb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xiansuo.dai <xiansuo.dai@ly.com>"
+    }
+  }
+}
