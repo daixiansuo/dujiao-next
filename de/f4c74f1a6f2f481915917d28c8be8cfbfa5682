@@ -1,0 +1,43 @@
+internal/modules/catalog/product/application/admin/operations_test.go
+  s_b0022b21502c84::t_cd5004ec34896e 179,182-183
+internal/modules/order/contract/store.go
+  s_b0022b21502c84::t_cd5004ec34896e 50
+internal/modules/catalog/product/integrationtest/application/product_admin_test.go
+  s_b0022b21502c84::t_edf96506c81658 16,19-20,22,197-301
+internal/i18n/messages.go
+  s_b0022b21502c84::t_cd5004ec34896e 193,601,1009
+openspec/changes/archive/2026-12-15-allow-historical-product-deletion/tasks.md
+  s_b0022b21502c84::t_5d863f2498a4c0 1-7
+internal/modules/catalog/product/application/admin/operations.go
+  s_b0022b21502c84::t_cd5004ec34896e 10,36,40
+openspec/specs/product-deletion/spec.md
+  s_b0022b21502c84::t_5d863f2498a4c0 1-21
+internal/modules/catalog/product/integrationtest/transport/admin_http_test.go
+  s_b0022b21502c84::t_edf96506c81658 97
+  s_b0022b21502c84::t_9c62cc23855099 191-224
+  s_b0022b21502c84::t_cd5004ec34896e 17,131,137,163
+internal/modules/catalog/product/application/admin/service.go
+  s_b0022b21502c84::t_cd5004ec34896e 23,25
+internal/modules/catalog/product/integrationtest/application/product_test_helpers_test.go
+  s_b0022b21502c84::t_cd5004ec34896e 75
+internal/bootstrap/catalogproduct/services.go
+  s_b0022b21502c84::t_cd5004ec34896e 59
+internal/modules/order/infrastructure/gormstore/order_store.go
+  s_b0022b21502c84::t_cd5004ec34896e 782-783,785-802
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "development:1.5.9+local.20261123",
+  "base_commit_sha": "def4c74f1a6f2f481915917d28c8be8cfbfa5682",
+  "prompts": {},
+  "sessions": {
+    "s_b0022b21502c84": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27901-b496-7921-b3fa-3b7d91e766cb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xiansuo.dai <xiansuo.dai@ly.com>"
+    }
+  }
+}
