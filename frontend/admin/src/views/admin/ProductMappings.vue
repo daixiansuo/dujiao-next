@@ -11,7 +11,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Switch } from '@/components/ui/switch'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Dialog, DialogScrollContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogScrollContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { confirmAction } from '@/utils/confirm'
 import { notifyError, notifySuccess } from '@/utils/notify'
@@ -19,9 +19,10 @@ import { getLocalizedText } from '@/utils/format'
 import { buildAdminCategoryPath, createAdminCategoryChildCountMap, createAdminCategoryMap, flattenAdminCategories, isAdminProductCategorySelectable } from '@/utils/category'
 import TableSkeleton from '@/components/TableSkeleton.vue'
 import ListPagination from '@/components/ListPagination.vue'
+import { useUpstreamCatalog, type UpstreamProduct } from '@/composables/useUpstreamCatalog'
 import { useListRefresh, type ListFetchOptions } from '@/composables/useListRefresh'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const loading = ref(true)
 const { refreshing, refreshList } = useListRefresh()
 const mappings = ref<(AdminProductMapping & { product?: AdminProduct })[]>([])
@@ -54,25 +55,6 @@ interface MappingDetail {
   sku_mappings: SkuMapping[]
 }
 
-interface UpstreamSku {
-  id: number
-  sku_code?: string
-  spec_values?: Record<string, string>
-  price_amount: number | string
-  stock_status: string
-  is_active: boolean
-}
-
-interface UpstreamProduct {
-  id: number
-  title: Record<string, string>
-  price_amount: number | string
-  currency?: string
-  is_active: boolean
-  category_id?: number
-  skus?: UpstreamSku[]
-}
-
 interface UpstreamCategory {
   id: number
   parent_id: number
@@ -88,13 +70,19 @@ const detailData = ref<MappingDetail | null>(null)
 const showImportModal = ref(false)
 const importConnectionId = ref('')
 const importCategoryId = ref('__none__')
-const upstreamProducts = ref<UpstreamProduct[]>([])
-const mappedUpstreamIds = ref<Set<number>>(new Set())
-const loadingUpstream = ref(false)
-const loadingMoreUpstream = ref(false)
-const upstreamPage = ref(1)
-const upstreamTotal = ref(0)
-const upstreamPageSize = 50
+const { upstreamProducts, mappedUpstreamIds, upstreamTotal, version: catalogVersion, status: catalogStatus,
+  page: catalogPage, changed: catalogChanged, reason: catalogReason, elapsed, retryCount,
+  loadingUpstream, remaining, pause: pauseCatalog, start: startCatalog, resume: resumeCatalog, stop: stopCatalog } = useUpstreamCatalog()
+const catalogSearch = ref('')
+const keyword = computed(() => catalogSearch.value.trim().toLowerCase())
+const catalogComplete = computed(() => catalogStatus.value === 'complete' && !catalogChanged.value && !!catalogVersion.value)
+const wholeCategory = computed(() => catalogComplete.value && !keyword.value)
+const catalogActive = computed(() => ['loading', 'waiting', 'timeout'].includes(catalogStatus.value))
+const catalogHint = computed(() => {
+  const key = `productMappings.import.catalogReason.${catalogReason.value}`
+  if (catalogReason.value && te(key)) return t(key)
+  return catalogChanged.value ? t('productMappings.import.catalogChanged') : ''
+})
 const selectedProductIds = ref<Set<number>>(new Set())
 const importExpandedIds = ref<Set<number>>(new Set())
 const importing = ref(false)
@@ -107,14 +95,25 @@ const importViewMode = ref<'category' | 'flat'>('category')
 const upstreamCategories = ref<UpstreamCategory[]>([])
 const upstreamCategoriesSupported = ref(false)
 const loadingUpstreamCategories = ref(false)
-// 分类下的真实商品数量（遍历全部上游分页统计得出，不受管理端已加载页数影响）。
-// null 表示统计尚未完成或失败，此时分类列表退回按已加载商品计数，不阻塞展示。
-const categoryProductCounts = ref<Map<number, number> | null>(null)
-const loadingCategoryCounts = ref(false)
-const categoryCountsFailed = ref(false)
 const expandedCategoryIds = ref<Set<number>>(new Set())
 const autoCreateCategory = ref(false)
 const categoryImporting = ref(false)
+const categoryFailed = ref(false)
+let catalogSession: AbortSignal | undefined
+
+// 请求失联不代表写入失败。切换连接或重新打开弹窗时仍隔离待核对的 ID。
+const pendingByConnection = new Map<string, Set<number>>()
+const pendingIds = ref(new Set<number>())
+const checking = ref(false)
+const busy = computed(() => importing.value || categoryImporting.value || checking.value)
+const failureIds = ref<number[]>([])
+const failedCategory = new Map<number, number>()
+const canImport = (id: number) => !mappedUpstreamIds.value.has(id) && !pendingIds.value.has(id)
+// 刷新后保留勾选意图，但仅允许提交新目录中已经重新出现的商品。
+const loadedIds = computed(() => new Set(upstreamProducts.value.map(p => p.id)))
+const availableSelection = (id: number) => loadedIds.value.has(id) && canImport(id)
+const selectedIds = computed(() => [...selectedProductIds.value].filter(availableSelection))
+const retryIds = computed(() => failureIds.value.filter(availableSelection))
 
 watch(importViewMode, mode => {
   if (mode === 'flat') autoCreateCategory.value = false
@@ -379,7 +378,7 @@ const handleDelete = async (mapping: AdminProductMapping) => {
 
 // --- Import dialog ---
 
-const selectableProducts = computed(() => upstreamProducts.value.filter((p) => !mappedUpstreamIds.value.has(p.id)))
+const selectableProducts = computed(() => visibleProducts.value.filter((p) => canImport(p.id)))
 
 const allSelected = computed(() => {
   if (selectableProducts.value.length === 0) return false
@@ -387,13 +386,16 @@ const allSelected = computed(() => {
 })
 
 const toggleSelectAll = () => {
-  selectedProductIds.value = allSelected.value
-    ? new Set()
-    : new Set(selectableProducts.value.map((p) => p.id))
+  const ids = new Set(selectedProductIds.value)
+  for (const p of selectableProducts.value) {
+    if (allSelected.value) ids.delete(p.id)
+    else ids.add(p.id)
+  }
+  selectedProductIds.value = ids
 }
 
 const toggleProduct = (id: number) => {
-  if (mappedUpstreamIds.value.has(id)) return
+  if (busy.value || !canImport(id)) return
   const next = new Set(selectedProductIds.value)
   next.has(id) ? next.delete(id) : next.add(id)
   selectedProductIds.value = next
@@ -438,148 +440,84 @@ const getSkuStockClass = (product: UpstreamProduct) => {
 const openImportModal = () => {
   importConnectionId.value = ''
   importCategoryId.value = '__none__'
-  upstreamProducts.value = []
-  upstreamTotal.value = 0
-  upstreamPage.value = 1
-  mappedUpstreamIds.value = new Set()
-  selectedProductIds.value = new Set()
-  importExpandedIds.value = new Set()
-  categoryProductCounts.value = null
-  categoryCountsFailed.value = false
   showImportModal.value = true
 }
 
 const closeImportModal = () => { showImportModal.value = false }
 
-const hasMoreUpstream = computed(() => upstreamProducts.value.length < upstreamTotal.value)
-
-const parseUpstreamResult = (res: any): { items: UpstreamProduct[]; total: number; mappedIds?: number[] } => {
-  const data = res.data.data
-  if (Array.isArray(data)) return { items: data, total: data.length }
-  return { items: data?.items || [], total: data?.total || 0, mappedIds: data?.mapped_ids }
-}
-
-const fetchUpstreamProducts = async (connectionId: string) => {
-  if (!connectionId) { upstreamProducts.value = []; upstreamTotal.value = 0; mappedUpstreamIds.value = new Set(); return }
-  loadingUpstream.value = true
-  upstreamPage.value = 1
-  try {
-    const res = await adminAPI.getUpstreamProducts({ connection_id: connectionId, page: 1, page_size: upstreamPageSize })
-    const { items, total, mappedIds } = parseUpstreamResult(res)
-    upstreamProducts.value = items
-    upstreamTotal.value = total
-    if (mappedIds) mappedUpstreamIds.value = new Set(mappedIds)
-  } catch { upstreamProducts.value = []; upstreamTotal.value = 0; mappedUpstreamIds.value = new Set() } finally { loadingUpstream.value = false }
-}
-
-const loadMoreUpstreamProducts = async () => {
-  if (!importConnectionId.value || loadingMoreUpstream.value || !hasMoreUpstream.value) return
-  loadingMoreUpstream.value = true
-  try {
-    const nextPage = upstreamPage.value + 1
-    const res = await adminAPI.getUpstreamProducts({ connection_id: importConnectionId.value, page: nextPage, page_size: upstreamPageSize })
-    const { items, total } = parseUpstreamResult(res)
-    upstreamProducts.value.push(...items)
-    upstreamTotal.value = total
-    upstreamPage.value = nextPage
-  } catch { /* ignore */ } finally { loadingMoreUpstream.value = false }
-}
-
-const fetchUpstreamCategories = async (connectionId: string) => {
-  if (!connectionId) { upstreamCategories.value = []; upstreamCategoriesSupported.value = false; return }
+// 商品预览暂停和重试不会中断分类请求。切换连接时两条请求分别取消。
+const fetchUpstreamCategories = async () => {
+  const signal = catalogSession
+  if (!signal || signal.aborted) return
+  const connectionId = importConnectionId.value
+  const retry = categoryFailed.value
+  categoryFailed.value = false
   loadingUpstreamCategories.value = true
   try {
-    const res = await adminAPI.getUpstreamCategories({ connection_id: connectionId })
-    const data = res.data.data as { supported?: boolean; categories?: UpstreamCategory[] } | null
-    upstreamCategories.value = data?.categories || []
-    upstreamCategoriesSupported.value = data?.supported ?? false
-    // If upstream doesn't support categories, fall back to flat mode
+    const res = await adminAPI.getUpstreamCategories({ connection_id: connectionId, catalog: 1 }, signal)
+    if (signal.aborted) return
+    upstreamCategories.value = res.data.data?.categories || []
+    upstreamCategoriesSupported.value = !!res.data.data?.supported
     if (!upstreamCategoriesSupported.value) importViewMode.value = 'flat'
-    else importViewMode.value = 'category'
+    else if (retry) importViewMode.value = 'category'
   } catch {
-    upstreamCategories.value = []
+    if (signal.aborted) return
+    categoryFailed.value = true
     upstreamCategoriesSupported.value = false
     importViewMode.value = 'flat'
-  } finally { loadingUpstreamCategories.value = false }
+  } finally { if (!signal.aborted) loadingUpstreamCategories.value = false }
 }
 
-// 拉取分类下的真实商品数量（后端遍历全部上游分页统计），避免商品数量较多时
-// 部分分类的商品仍在未加载的分页中，导致分类列表里看不到、误以为“对接不全”
-// 统计要遍历上游全部分页，商品多时较慢，所以不参与列表的加载态。
-const fetchUpstreamCategoryCounts = async (connectionId: string) => {
-  if (!connectionId) return
-  loadingCategoryCounts.value = true
-  categoryCountsFailed.value = false
-  try {
-    const res = await adminAPI.getUpstreamCategoryCounts({ connection_id: connectionId })
-    if (importConnectionId.value !== connectionId) return  // 已切换连接，丢弃过期结果
-    const counts = (res.data.data?.counts || {}) as Record<string, number>
-    categoryProductCounts.value = new Map(Object.entries(counts).map(([k, v]) => [Number(k), v]))
-  } catch {
-    if (importConnectionId.value !== connectionId) return
-    categoryProductCounts.value = null
-    categoryCountsFailed.value = true
-  } finally {
-    if (importConnectionId.value === connectionId) loadingCategoryCounts.value = false
-  }
-}
-
-// Group upstream products by category_id
-const productsByCategory = computed(() => {
-  const map = new Map<number, UpstreamProduct[]>()
-  for (const p of upstreamProducts.value) {
-    const catId = p.category_id || 0
-    if (!map.has(catId)) map.set(catId, [])
-    map.get(catId)!.push(p)
-  }
-  return map
+const categoryPaths = computed(() => {
+  const cats = new Map(upstreamCategories.value.map(c => [c.id, c]))
+  const paths = new Map([[0, t('productMappings.import.uncategorized')]])
+  for (const cat of cats.values()) paths.set(cat.id, buildAdminCategoryPath(cat, cats, item => getLocalizedText(item.name)))
+  return paths
 })
 
-// Build display list: upstream categories with product counts.
-// productCount 优先取 categoryProductCounts（后端统计的真实全量数量），而不是
-// upstreamProducts（管理端当前已加载的分页），否则商品较多时未加载分页里的
-// 分类会被误判为空、从列表里消失。统计未就绪时退回已加载数量。
+// 两种视图共用搜索结果，筛选只影响可见行和全选范围，不清空之前的选择。
+const visibleProducts = computed(() => {
+  const q = keyword.value
+  if (!q) return upstreamProducts.value
+  return upstreamProducts.value.filter(p => String(p.id) === q ||
+    categoryPaths.value.get(p.category_id || 0)?.toLowerCase().includes(q) ||
+    Object.values(p.title || {}).some(title => String(title).toLowerCase().includes(q)))
+})
+
+const productsByCategory = computed(() => {
+  const groups = new Map<number, UpstreamProduct[]>()
+  for (const product of visibleProducts.value) {
+    const id = product.category_id || 0
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id)!.push(product)
+  }
+  return groups
+})
+
 const categoryDisplayList = computed(() => {
-  // Build parent map for breadcrumb
-  const catMap = new Map(upstreamCategories.value.map(c => [c.id, c]))
-  const counts = categoryProductCounts.value
-  const countOf = (catId: number) => counts ? (counts.get(catId) || 0) : (productsByCategory.value.get(catId) || []).length
-
-  const result: { category: UpstreamCategory; productCount: number; path: string; nonMappedCount: number; fullyLoaded: boolean }[] = []
-
-  for (const cat of upstreamCategories.value) {
-    const productCount = countOf(cat.id)
-    if (productCount === 0) continue  // Skip empty categories
-
-    const loadedProducts = productsByCategory.value.get(cat.id) || []
-    const path = buildAdminCategoryPath(cat, catMap, item => getLocalizedText(item.name))
-    // 未映射数量只能基于已加载商品估算；未全部加载时不能当作准确值展示/用于禁用按钮
-    const fullyLoaded = loadedProducts.length >= productCount
-    const loadedNonMapped = loadedProducts.filter(p => !mappedUpstreamIds.value.has(p.id)).length
-    // 未全部加载时，未映射数至少等于“已加载且未映射”的数量，避免因分页未加载全就误判为 0 导致按钮被禁用
-    const nonMappedCount = fullyLoaded ? loadedNonMapped : Math.max(loadedNonMapped, 1)
-
-    result.push({ category: cat, productCount, path, nonMappedCount, fullyLoaded })
+  const result = []
+  for (const [id, path] of categoryPaths.value) {
+    const products = productsByCategory.value.get(id) || []
+    if (!products.length && (!id || !path.toLowerCase().includes(keyword.value))) continue
+    const ids = products.filter(p => canImport(p.id)).map(p => p.id)
+    const mapped = products.filter(p => mappedUpstreamIds.value.has(p.id)).length
+    result.push({ id, path, productCount: products.length, ids, mapped, pending: products.length - ids.length - mapped })
   }
-
-  // Also include uncategorized (category_id = 0) if any
-  const uncategorizedCount = countOf(0)
-  if (uncategorizedCount > 0) {
-    const loadedUncategorized = productsByCategory.value.get(0) || []
-    const fullyLoaded = loadedUncategorized.length >= uncategorizedCount
-    const loadedNonMapped = loadedUncategorized.filter(p => !mappedUpstreamIds.value.has(p.id)).length
-    const nonMappedCount = fullyLoaded ? loadedNonMapped : Math.max(loadedNonMapped, 1)
-    result.push({
-      category: { id: 0, parent_id: 0, slug: '', name: {}, icon: '', sort_order: -1 },
-      productCount: uncategorizedCount,
-      path: t('productMappings.import.uncategorized'),
-      nonMappedCount,
-      fullyLoaded,
-    })
-  }
-
   return result
 })
+
+const markMapped = (ids: number[]) => {
+  mappedUpstreamIds.value = new Set([...mappedUpstreamIds.value, ...ids])
+}
+
+// 超时后只核对本地映射，避免从上游重新拉取第一页。
+const reconcileMapped = async () => {
+  const id = importConnectionId.value
+  try {
+    const res = await adminAPI.getUpstreamProducts({ connection_id: id, mapped_only: 1 })
+    if (importConnectionId.value === id) markMapped(res.data.data?.mapped_ids || [])
+  } catch { /* 请求错误由 API 层提示，保留当前选择。 */ }
+}
 
 const toggleCategoryExpand = (catId: number) => {
   const s = new Set(expandedCategoryIds.value)
@@ -590,7 +528,7 @@ const toggleCategoryExpand = (catId: number) => {
 const selectAllInCategory = (catId: number, v: boolean | 'indeterminate') => {
   const products = productsByCategory.value.get(catId) || []
   const s = new Set(selectedProductIds.value)
-  const nonMapped = products.filter(p => !mappedUpstreamIds.value.has(p.id))
+  const nonMapped = products.filter(p => canImport(p.id))
   if (v === true) {
     for (const p of nonMapped) s.add(p.id)
   } else {
@@ -601,7 +539,7 @@ const selectAllInCategory = (catId: number, v: boolean | 'indeterminate') => {
 
 const isCategoryAllSelected = (catId: number) => {
   const products = productsByCategory.value.get(catId) || []
-  const nonMapped = products.filter(p => !mappedUpstreamIds.value.has(p.id))
+  const nonMapped = products.filter(p => canImport(p.id))
   return nonMapped.length > 0 && nonMapped.every(p => selectedProductIds.value.has(p.id))
 }
 
@@ -610,7 +548,7 @@ function importOutcomeUnknown(error: { businessCode?: number; httpStatus?: numbe
   return status === undefined || status < 400 || status >= 500
 }
 
-// A lost response may follow a committed import. Read persisted membership before reporting it.
+// 按持久化的批次成员校正统计。具体商品是否已映射仍需按 ID 核对。
 const reconcileBatch = async (result: NonNullable<typeof batchResult.value>) => {
   try {
     const res = await adminAPI.getProducts({ import_batch_id: result.id, page_size: 1 })
@@ -634,8 +572,8 @@ function newImportBatchID(): string {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-const handleImportCategory = async (catId: number) => {
-  if (!importConnectionId.value) return
+const handleImportCategory = async (catId: number, ids: number[]) => {
+  if (busy.value || !wholeCategory.value || !importConnectionId.value || !ids.length) return
   // Validate: must have autoCreateCategory or a selected local category
   const localCatId = !autoCreateCategory.value && importCategoryId.value !== '__none__' ? Number(importCategoryId.value) : 0
   if (!autoCreateCategory.value && localCatId === 0) {
@@ -650,15 +588,18 @@ const handleImportCategory = async (catId: number) => {
   const batchID = newImportBatchID()
   batchResult.value = undefined
   categoryImporting.value = true
+  const paused = pauseCatalog()
+  failureIds.value = []
   try {
     const res = await adminAPI.batchImportByCategory({
       import_batch_id: batchID,
       connection_id: Number(importConnectionId.value),
       upstream_category_id: catId,
+      catalog_version: catalogVersion.value,
       auto_create_category: autoCreateCategory.value,
       local_category_id: localCatId || undefined,
     })
-    const data = res.data.data as { total: number; success_count: number; import_batch_id: string; created_count: number; existing_count: number; category_name?: string } | null
+    const data = res.data.data as { errors?: { upstream_product_id: number; error: string }[]; mapped_ids?: number[]; total: number; success_count: number; import_batch_id: string; created_count: number; existing_count: number; category_name?: string } | null
     const total = data?.total || 0
     const success = data?.success_count || 0
     if (data?.import_batch_id === batchID) batchResult.value = { id: batchID, created: data.created_count, existing: data.existing_count, failed: total - success, uncertain: 0 }
@@ -667,38 +608,87 @@ const handleImportCategory = async (catId: number) => {
     } else {
       notifySuccess(t('productMappings.import.categoryImportPartial', { success, total }))
     }
-    // Refresh mapped IDs and list
-    fetchUpstreamProducts(importConnectionId.value)
-    fetchUpstreamCategoryCounts(importConnectionId.value)
+    if (data?.mapped_ids) markMapped(data.mapped_ids)
+    else await reconcileMapped()
+    recordFailures(data?.errors || [], catId)
     fetchMappings(1)
     fetchCategories()
   } catch (err: any) {
     if (importOutcomeUnknown(err)) {
-      batchResult.value = { id: batchID, created: 0, existing: 0, failed: 0, uncertain: 1 }
-      await reconcileBatch(batchResult.value)
-      batchResult.value.uncertain = 1
+      for (const id of ids) pendingIds.value.add(id)
+      batchResult.value = { id: batchID, created: 0, existing: 0, failed: 0, uncertain: ids.length }
+      await checkResults()
     }
     notifyError(err?.response?.data?.message || err?.message)
-  } finally { categoryImporting.value = false }
+  } finally {
+    categoryImporting.value = false
+    if (paused) resumeCatalog()
+  }
 }
 
-watch(importConnectionId, (value) => {
-  selectedProductIds.value = new Set()
-  importExpandedIds.value = new Set()
-  expandedCategoryIds.value = new Set()
-  autoCreateCategory.value = false
-  categoryProductCounts.value = null
-  categoryCountsFailed.value = false
-  loadingCategoryCounts.value = false
-  fetchUpstreamProducts(value)
-  fetchUpstreamCategories(value)
-  fetchUpstreamCategoryCounts(value)
+function loadCatalog(refresh = false) {
+  const id = importConnectionId.value
+  catalogSession = startCatalog(id, refresh)
+  if (!refresh) {
+    pendingIds.value = pendingByConnection.get(id) || new Set()
+    if (id) pendingByConnection.set(id, pendingIds.value)
+    selectedProductIds.value = new Set()
+    importExpandedIds.value = new Set()
+    expandedCategoryIds.value = new Set()
+    failureIds.value = []
+    failedCategory.clear()
+    autoCreateCategory.value = false
+    catalogSearch.value = ''
+    upstreamCategories.value = []
+    upstreamCategoriesSupported.value = false
+    categoryFailed.value = false
+    importViewMode.value = 'category'
+    batchResult.value = undefined
+  }
+  if (id) void fetchUpstreamCategories()
+}
+
+watch([showImportModal, importConnectionId], ([open]) => {
+  if (open) loadCatalog()
+  else stopCatalog()
 })
+
+// 新目录可能带回其他管理员刚建立的映射，已确认的 ID 不能再次提交。
+watch(mappedUpstreamIds, mapped => {
+  for (const id of mapped) {
+    pendingIds.value.delete(id)
+    failedCategory.delete(id)
+    selectedProductIds.value.delete(id)
+  }
+})
+
+const checkResults = async () => {
+  checking.value = true
+  try {
+    if (batchResult.value) await reconcileBatch(batchResult.value)
+    await reconcileMapped()
+    void fetchMappings(1)
+  } finally { checking.value = false }
+}
+
+const recordFailures = (failures: { upstream_product_id: number; error?: string }[], category?: number) => {
+  failureIds.value = failures.map(r => r.upstream_product_id).filter(canImport)
+  for (const id of failureIds.value) {
+    selectedProductIds.value.add(id)
+    if (category !== undefined) failedCategory.set(id, category)
+  }
+  if (failures.length) notifyError(failures.map(r => {
+    const prod = upstreamProducts.value.find(p => p.id === r.upstream_product_id)
+    return `${prod ? getLocalizedText(prod.title) : '#' + r.upstream_product_id}: ${r.error || t('productMappings.import.unknownError')}`
+  }).join('\n'))
+}
 
 const BATCH_SIZE = 3
 
-const handleBatchImport = async () => {
-  const ids = Array.from(selectedProductIds.value)
+const handleBatchImport = async (source: Iterable<number>, category?: number) => {
+  if (busy.value || !importConnectionId.value) return
+  // 确认前固定可见范围。后续翻页、搜索或其他分类的勾选都不能扩大本批商品。
+  const ids = Array.from(source).filter(canImport)
   if (ids.length === 0) return
   // 自动创建分类开关只在分类视图显示；平铺视图下即使状态残留也不能生效
   const inCategoryView = importViewMode.value === 'category' && upstreamCategoriesSupported.value
@@ -709,33 +699,49 @@ const handleBatchImport = async () => {
     notifyError(t(inCategoryView ? 'productMappings.import.selectCategoryFirst' : 'productMappings.import.selectCategoryRequired'))
     return
   }
+  if (autoCreate && ids.some(id => (category ?? failedCategory.get(id)) === 0)) {
+    notifyError(t('productMappings.import.uncategorizedNeedsLocalCategory'))
+    return
+  }
   const batchID = newImportBatchID()
-  batchResult.value = undefined
   importing.value = true
+  const paused = pauseCatalog()
   importProgress.value = { done: 0, total: ids.length, success: 0 }
   const allResults: { upstream_product_id: number; success: boolean; already_exists?: boolean; uncertain?: boolean; error?: string }[] = []
   let successCount = 0
   let supportsBatch = true
 
   try {
-    // 分批导入，每批 BATCH_SIZE 条
-    for (let i = 0; i < ids.length; i += BATCH_SIZE) {
-      const batchIds = ids.slice(i, i + BATCH_SIZE)
+    if (category !== undefined && !await confirmAction(t('productMappings.import.confirmLoaded', {
+      name: categoryPaths.value.get(category), count: ids.length,
+    }))) return
+    batchResult.value = undefined
+    failureIds.value = []
+    // 重试分类失败项时也要复核原分类，不能与普通勾选项共用同一请求。
+    for (let i = 0; i < ids.length;) {
+      const expected = category ?? failedCategory.get(ids[i]!)
+      const batchIds: number[] = []
+      while (i < ids.length && batchIds.length < BATCH_SIZE && (category ?? failedCategory.get(ids[i]!)) === expected) {
+        batchIds.push(ids[i++]!)
+      }
       try {
         const res = await adminAPI.batchImportUpstreamProducts({
           import_batch_id: batchID,
           connection_id: Number(importConnectionId.value),
           upstream_product_ids: batchIds,
+          expected_upstream_category_id: expected,
           category_id: categoryId || undefined,
           auto_create_category: autoCreate,
         })
         const result = res.data.data as { results?: typeof allResults; success_count?: number; import_batch_id?: string } | null
         if (result?.import_batch_id !== batchID) supportsBatch = false
-        const batchResults = result?.results || []
-        allResults.push(...batchResults)
-        successCount += result?.success_count || 0
+        for (const id of batchIds) {
+          const item = result?.results?.find(r => r.upstream_product_id === id)
+          if (item?.success) successCount++
+          allResults.push(item ?? { upstream_product_id: id, success: false, uncertain: true })
+        }
       } catch (batchErr: any) {
-        if ((batchErr?.httpStatus ?? batchErr?.response?.status) === 404) {
+        if (expected === undefined && (batchErr?.httpStatus ?? batchErr?.response?.status) === 404) {
           // 后端不支持批量接口，逐条导入
           for (const id of batchIds) {
             try {
@@ -753,39 +759,35 @@ const handleBatchImport = async () => {
           }
         }
       }
-      importProgress.value = { done: Math.min(i + BATCH_SIZE, ids.length), total: ids.length, success: successCount }
+      importProgress.value = { done: i, total: ids.length, success: successCount }
     }
 
     const existing = allResults.filter(r => r.already_exists).length
-    const uncertain = allResults.filter(r => r.uncertain).length
-    const failed = ids.length - successCount - existing - uncertain
+    const uncertain = allResults.filter(r => r.uncertain)
+    const failures = allResults.filter(r => !r.success && !r.already_exists && !r.uncertain)
+    markMapped(allResults.filter(r => r.success || r.already_exists).map(r => r.upstream_product_id))
+    for (const row of uncertain) {
+      pendingIds.value.add(row.upstream_product_id)
+      selectedProductIds.value.delete(row.upstream_product_id)
+    }
+    recordFailures(failures, category)
+    const counts = { created: successCount, existing, failed: failures.length, uncertain: uncertain.length }
     if (supportsBatch) {
-      batchResult.value = { id: batchID, created: successCount, existing, failed, uncertain }
-      if (existing || uncertain) await reconcileBatch(batchResult.value)
+      batchResult.value = { id: batchID, ...counts }
+      if (existing || uncertain.length) await reconcileBatch(batchResult.value)
     }
-    const confirmed = batchResult.value ?? { created: successCount, existing, failed, uncertain }
-    if (confirmed.created + confirmed.existing === ids.length) {
-      notifySuccess(t('productMappings.import.batchCounts', confirmed))
-      closeImportModal()
-    } else {
-      const failures = allResults.filter((r) => !r.success && !r.already_exists && !r.uncertain)
-      const failedDetails = failures.map((r) => {
-        const prod = upstreamProducts.value.find((p) => p.id === r.upstream_product_id)
-        const name = prod ? getLocalizedText(prod.title) : `#${r.upstream_product_id}`
-        return `${name}: ${r.error || t('productMappings.import.unknownError')}`
-      }).join('\n')
-      if (successCount > 0) notifySuccess(t('productMappings.import.batchPartial', { success: successCount, total: ids.length }))
-      if (failedDetails) notifyError(failedDetails)
-      const successIds = new Set(allResults.filter((r) => r.success || r.already_exists).map((r) => r.upstream_product_id))
-      selectedProductIds.value = new Set([...selectedProductIds.value].filter(id => !successIds.has(id)))
-    }
-    // 更新已映射标识
-    const newMapped = new Set(mappedUpstreamIds.value)
-    for (const r of allResults) { if (r.success || r.already_exists) newMapped.add(r.upstream_product_id) }
-    mappedUpstreamIds.value = newMapped
-    if (uncertain) fetchUpstreamProducts(importConnectionId.value)
-    fetchMappings(1)
-  } catch (err: any) { notifyError(err?.response?.data?.message || err?.message) } finally { importing.value = false }
+    if (uncertain.length) await reconcileMapped()
+    const confirmed = batchResult.value ?? counts
+    if (confirmed.created + confirmed.existing === ids.length) notifySuccess(t('productMappings.import.batchCounts', confirmed))
+    else if (successCount) notifySuccess(t('productMappings.import.batchPartial', { success: successCount, total: ids.length }))
+    void fetchMappings(1)
+    if (autoCreate) void fetchCategories()
+  } catch (err: any) {
+    notifyError(err?.response?.data?.message || err?.message)
+  } finally {
+    importing.value = false
+    if (paused) resumeCatalog()
+  }
 }
 
 onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
@@ -1085,18 +1087,24 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
     </div>
 
     <!-- Import Dialog -->
-    <Dialog v-model:open="showImportModal" @update:open="(value: boolean) => { if (!value) closeImportModal() }">
-      <DialogScrollContent class="w-[calc(100vw-1rem)] max-w-5xl max-h-[85vh] p-4 sm:p-6" @interact-outside="(e: Event) => e.preventDefault()">
+    <Dialog :open="showImportModal" @update:open="(value: boolean) => { if (!value && !busy) closeImportModal() }">
+      <DialogScrollContent class="my-2 flex max-h-[90dvh] w-[calc(100vw-1rem)] max-w-5xl flex-col gap-3 p-4 sm:p-6" @interact-outside="(e: Event) => e.preventDefault()">
         <DialogHeader>
           <DialogTitle>{{ t('productMappings.importTitle') }}</DialogTitle>
+          <DialogDescription class="sr-only">{{ t('productMappings.import.selectConnectionFirst') }}</DialogDescription>
         </DialogHeader>
-        <ImportBatchResult v-if="batchResult" v-bind="batchResult" />
-        <div class="space-y-5">
+        <!-- 优先让商品区使用剩余高度。极矮窗口允许表单滚动，底部操作始终留在弹窗内。 -->
+        <div class="-mx-1 flex min-h-0 flex-col gap-3 overflow-y-auto p-1">
+          <ImportBatchResult v-if="batchResult" v-bind="batchResult" class="shrink-0" />
+          <div v-if="retryIds.length || pendingIds.size" class="flex shrink-0 flex-wrap items-center gap-2 text-xs">
+            <Button v-if="retryIds.length" size="sm" variant="outline" :disabled="busy" @click="handleBatchImport(retryIds)">{{ t('productMappings.import.retryFailed', { count: retryIds.length }) }}</Button>
+            <Button v-if="pendingIds.size" size="sm" variant="outline" :disabled="busy" @click="checkResults">{{ t('productMappings.import.recheck', { count: pendingIds.size }) }}</Button>
+          </div>
           <!-- Connection selector + view mode toggle -->
-          <div class="flex flex-col gap-4 lg:flex-row lg:items-end">
+          <div class="flex shrink-0 flex-col gap-3 lg:flex-row lg:items-end">
             <div class="min-w-[200px] flex-1">
               <label class="mb-1.5 block text-xs font-medium text-muted-foreground">{{ t('productMappings.import.selectConnection') }}</label>
-              <Select v-model="importConnectionId">
+              <Select v-model="importConnectionId" :disabled="busy">
                 <SelectTrigger class="h-9 w-full"><SelectValue :placeholder="t('productMappings.import.selectConnectionPlaceholder')" /></SelectTrigger>
                 <SelectContent>
                   <SelectItem v-for="conn in connections" :key="conn.id" :value="String(conn.id)">{{ conn.name }}</SelectItem>
@@ -1106,12 +1114,12 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
             <!-- View mode tabs (only show when categories are supported) -->
             <div v-if="importConnectionId && upstreamCategoriesSupported" class="flex items-center gap-1 rounded-lg border border-border p-0.5">
               <button
-                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                :disabled="busy" class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
                 :class="importViewMode === 'category' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
                 @click="importViewMode = 'category'"
               >{{ t('productMappings.import.byCategory') }}</button>
               <button
-                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                :disabled="busy" class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
                 :class="importViewMode === 'flat' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'"
                 @click="importViewMode = 'flat'"
               >{{ t('productMappings.import.flatList') }}</button>
@@ -1119,14 +1127,14 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
           </div>
 
           <!-- Category options: auto-create + local category selector -->
-          <div v-if="importConnectionId" class="flex flex-col gap-4 lg:flex-row lg:items-end">
+          <div v-if="importConnectionId" class="flex shrink-0 flex-col gap-3 lg:flex-row lg:items-end">
             <div v-if="importViewMode === 'category' && upstreamCategoriesSupported" class="flex items-center gap-2">
-              <Switch id="auto-create-cat" v-model="autoCreateCategory" />
+              <Switch id="auto-create-cat" v-model="autoCreateCategory" :disabled="busy" />
               <Label for="auto-create-cat" class="text-xs font-medium text-muted-foreground cursor-pointer">{{ t('productMappings.import.autoCreateCategory') }}</Label>
             </div>
             <div v-if="!autoCreateCategory || importViewMode === 'flat'" class="min-w-[200px] flex-1">
               <label class="mb-1.5 block text-xs font-medium text-muted-foreground">{{ t('productMappings.import.category') }}</label>
-              <Select v-model="importCategoryId">
+              <Select v-model="importCategoryId" :disabled="busy">
                 <SelectTrigger class="h-9 w-full"><SelectValue :placeholder="t('productMappings.import.categoryPlaceholder')" /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__none__">{{ t('productMappings.import.noCategory') }}</SelectItem>
@@ -1145,58 +1153,82 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
             </div>
           </div>
 
+          <div v-if="importConnectionId" class="shrink-0 space-y-2">
+            <div class="flex items-center gap-2">
+              <Input v-model="catalogSearch" type="search" class="h-9 min-w-0" :placeholder="t('productMappings.import.catalogSearch')" />
+              <Button size="sm" variant="outline" :disabled="busy" @click="loadCatalog(true)">{{ t('productMappings.import.refreshCatalog') }}</Button>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" role="status">
+              <span class="font-medium tabular-nums">{{ upstreamProducts.length }} / {{ upstreamTotal || (catalogComplete ? 0 : '—') }}</span>
+              <span :class="{ 'text-amber-600': ['failed', 'incomplete'].includes(catalogStatus) }">{{ t(`productMappings.import.catalogStatus.${catalogStatus}`, { seconds: remaining }) }}</span>
+              <span v-if="catalogStatus === 'loading'" class="tabular-nums" :class="{ 'text-amber-600': elapsed >= 10 }">{{ t('productMappings.import.pageElapsed', { page: catalogPage, seconds: elapsed }) }}</span>
+              <span v-else-if="!catalogComplete">{{ t('productMappings.import.pageNumber', { page: catalogPage }) }}</span>
+              <span v-if="retryCount && catalogActive">{{ t('productMappings.import.retryCount', { count: retryCount }) }}</span>
+              <span v-if="keyword">{{ t('productMappings.import.searchMatches', { count: visibleProducts.length }) }}</span>
+              <button v-if="catalogActive" class="ml-auto font-medium text-primary hover:underline" :disabled="busy" @click="pauseCatalog">{{ t('productMappings.import.pauseCatalog') }}</button>
+              <button v-else-if="catalogStatus === 'failed' || catalogStatus === 'paused'" class="ml-auto font-medium text-primary hover:underline" :disabled="busy" @click="resumeCatalog">{{ t('productMappings.import.resumeCatalog') }}</button>
+            </div>
+            <p v-if="catalogHint" class="text-xs text-amber-600">{{ catalogHint }}</p>
+            <div v-if="categoryFailed" class="flex flex-wrap items-center gap-2 text-xs text-amber-600">
+              {{ t('productMappings.import.categoryFailed') }}
+              <button class="font-medium text-primary hover:underline" :disabled="busy" @click="fetchUpstreamCategories">{{ t('productMappings.import.retryCategories') }}</button>
+            </div>
+            <p v-else-if="!loadingUpstreamCategories && !upstreamCategoriesSupported" class="text-xs text-muted-foreground">{{ t('productMappings.import.categoryUnsupported') }}</p>
+            <div v-if="upstreamTotal && catalogStatus !== 'complete'" class="h-1 overflow-hidden rounded-full bg-muted">
+              <div class="h-full bg-primary transition-all" :style="{ width: `${Math.min(100, 100 * upstreamProducts.length / upstreamTotal)}%` }" />
+            </div>
+          </div>
+
           <!-- ===== Category View Mode ===== -->
-          <div v-if="importViewMode === 'category' && upstreamCategoriesSupported" class="rounded-lg border border-border overflow-hidden">
-            <div v-if="!importConnectionId" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t('productMappings.import.selectConnectionFirst') }}</div>
-            <div v-else-if="loadingUpstream || loadingUpstreamCategories" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t('productMappings.import.upstreamProductLoading') }}</div>
-            <div v-else-if="categoryDisplayList.length === 0" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t('productMappings.import.noUpstreamProducts') }}</div>
-            <div v-else class="divide-y divide-border max-h-[55vh] overflow-y-auto">
-              <div v-if="loadingCategoryCounts || categoryCountsFailed" class="px-4 py-2 text-xs text-muted-foreground">
-                {{ t(loadingCategoryCounts ? 'productMappings.import.categoryCountsLoading' : 'productMappings.import.categoryCountsFailed') }}
-              </div>
-              <div v-for="catItem in categoryDisplayList" :key="catItem.category.id">
+          <div v-if="importViewMode === 'category' && upstreamCategoriesSupported" class="flex min-h-36 flex-col overflow-hidden rounded-lg border border-border">
+            <div v-if="categoryDisplayList.length === 0" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t('productMappings.import.noMatches') }}</div>
+            <div v-else class="min-h-0 divide-y divide-border overflow-y-auto overscroll-contain">
+              <div v-for="catItem in categoryDisplayList" :key="catItem.id">
                 <!-- Category header -->
-                <div class="flex items-center gap-3 px-4 py-3 bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors" @click="toggleCategoryExpand(catItem.category.id)">
-                  <svg class="h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200" :class="expandedCategoryIds.has(catItem.category.id) ? 'rotate-90' : ''" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
+                <div class="flex flex-wrap items-center gap-2 px-3 py-2.5 bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors" @click="toggleCategoryExpand(catItem.id)">
+                  <svg class="h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200" :class="expandedCategoryIds.has(catItem.id) ? 'rotate-90' : ''" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
                     <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd" />
                   </svg>
-                  <div class="min-w-0 flex-1">
+                  <div class="min-w-0 flex-1 basis-40 [overflow-wrap:anywhere]">
                     <span class="text-sm font-medium text-foreground">{{ catItem.path }}</span>
-                    <span class="ml-2 text-xs text-muted-foreground">{{ t('productMappings.import.productsCount', { count: catItem.productCount }) }}</span>
-                    <span v-if="catItem.fullyLoaded && catItem.nonMappedCount < catItem.productCount" class="ml-1 text-xs text-amber-600">({{ catItem.productCount - catItem.nonMappedCount }} {{ t('productMappings.import.alreadyMapped') }})</span>
+                    <span class="ml-2 text-xs text-muted-foreground">{{ catItem.productCount
+                      ? t(catalogComplete ? 'productMappings.import.productsCount' : 'productMappings.import.loadedCount', { count: catItem.productCount })
+                      : t(catalogComplete ? 'productMappings.import.emptyCategory' : 'productMappings.import.waitingCategory') }}</span>
+                    <span v-if="catItem.mapped" class="ml-1 text-xs text-amber-600">({{ catItem.mapped }} {{ t('productMappings.import.alreadyMapped') }})</span>
                   </div>
-                  <div class="flex items-center gap-2 shrink-0" @click.stop>
-                    <Checkbox
-                      :model-value="isCategoryAllSelected(catItem.category.id)"
-                      @update:model-value="(v) => selectAllInCategory(catItem.category.id, v)"
+                  <div v-if="catItem.productCount" class="ml-auto flex max-w-full items-center gap-2" @click.stop>
+                    <Checkbox :disabled="busy || !catItem.ids.length" :aria-label="catItem.path"
+                      :model-value="isCategoryAllSelected(catItem.id)"
+                      @update:model-value="(v) => selectAllInCategory(catItem.id, v)"
                     />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      class="h-7 text-xs"
-                      :disabled="categoryImporting || importing || catItem.nonMappedCount === 0"
-                      @click="handleImportCategory(catItem.category.id)"
+                    <Button v-if="wholeCategory" size="sm" variant="outline" class="h-7 text-xs"
+                      :disabled="busy || !catItem.ids.length || !!catItem.pending"
+                      @click="handleImportCategory(catItem.id, catItem.ids)"
                     >{{ t('productMappings.import.importCategory') }}</Button>
+                    <Button v-else-if="catItem.ids.length" size="sm" variant="outline" class="h-7 text-xs"
+                      :disabled="busy" @click="handleBatchImport(catItem.ids, catItem.id)"
+                    >{{ t(keyword ? 'productMappings.import.importFiltered' : 'productMappings.import.importLoaded', { count: catItem.ids.length }) }}</Button>
                   </div>
                 </div>
 
                 <!-- Expanded product list under this category -->
-                <div v-if="expandedCategoryIds.has(catItem.category.id)">
+                <div v-if="expandedCategoryIds.has(catItem.id)">
                   <div
-                    v-for="product in (productsByCategory.get(catItem.category.id) || [])"
+                    v-for="product in (productsByCategory.get(catItem.id) || [])"
                     :key="product.id"
                     class="transition-colors border-t border-border/30"
                     :class="[selectedProductIds.has(product.id) ? 'bg-primary/5' : '', mappedUpstreamIds.has(product.id) ? 'opacity-50' : '']"
                   >
-                    <div class="flex items-center gap-3 px-4 pl-11 py-2.5" :class="mappedUpstreamIds.has(product.id) ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-muted/20'" @click="toggleProduct(product.id)">
+                    <div class="flex items-center gap-3 px-4 pl-11 py-2.5" :class="busy || !canImport(product.id) ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-muted/20'" @click="toggleProduct(product.id)">
                       <div @click.stop>
-                        <Checkbox :model-value="selectedProductIds.has(product.id)" :disabled="mappedUpstreamIds.has(product.id)" @update:model-value="() => toggleProduct(product.id)" />
+                        <Checkbox :model-value="selectedProductIds.has(product.id)" :disabled="busy || !canImport(product.id)" @update:model-value="() => toggleProduct(product.id)" />
                       </div>
                       <div class="min-w-0 flex-1">
                         <div class="flex flex-wrap items-center gap-2">
                           <span class="break-words text-sm text-foreground sm:truncate">{{ getLocalizedText(product.title) }}</span>
                           <span class="shrink-0 text-[10px] font-mono text-muted-foreground">#{{ product.id }}</span>
-                          <span v-if="mappedUpstreamIds.has(product.id)" class="shrink-0 inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] text-amber-700">
+                          <span v-if="pendingIds.has(product.id)" class="text-xs text-amber-600">{{ t('productMappings.import.pending') }}</span>
+                          <span v-else-if="mappedUpstreamIds.has(product.id)" class="shrink-0 inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] text-amber-700">
                             {{ t('productMappings.import.alreadyMapped') }}
                           </span>
                         </div>
@@ -1208,40 +1240,26 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
                       </div>
                     </div>
                   </div>
-                  <div v-if="!catItem.fullyLoaded" class="px-4 pl-11 py-2 text-xs text-muted-foreground border-t border-border/30">
-                    {{ t('productMappings.import.categoryPartiallyLoaded', { loaded: (productsByCategory.get(catItem.category.id) || []).length, total: catItem.productCount }) }}
-                  </div>
                 </div>
-              </div>
-
-              <!-- Load more for category mode -->
-              <div v-if="hasMoreUpstream" class="px-4 py-3 text-center border-t border-border/50">
-                <button
-                  class="inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-xs font-medium text-primary hover:bg-primary/5 transition-colors disabled:opacity-50"
-                  :disabled="loadingMoreUpstream"
-                  @click="loadMoreUpstreamProducts"
-                >
-                  {{ loadingMoreUpstream ? t('productMappings.import.loadingMore') : t('productMappings.import.loadMore', { remaining: upstreamTotal - upstreamProducts.length }) }}
-                </button>
               </div>
             </div>
           </div>
 
           <!-- ===== Flat List View Mode ===== -->
-          <div v-if="importViewMode === 'flat' || !upstreamCategoriesSupported" class="rounded-lg border border-border overflow-hidden">
+          <div v-if="importViewMode === 'flat' || !upstreamCategoriesSupported" class="flex min-h-36 flex-col overflow-hidden rounded-lg border border-border">
             <div v-if="!importConnectionId" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t('productMappings.import.selectConnectionFirst') }}</div>
             <div v-else-if="loadingUpstream" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t('productMappings.import.upstreamProductLoading') }}</div>
-            <div v-else-if="upstreamProducts.length === 0" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t('productMappings.import.noUpstreamProducts') }}</div>
-            <div v-else>
-              <div class="flex items-center gap-3 border-b border-border bg-muted/40 px-4 py-2.5">
-                <Checkbox :model-value="allSelected ? true : (selectedProductIds.size > 0 ? 'indeterminate' : false)" @update:model-value="toggleSelectAll" />
-                <span class="text-xs font-medium text-muted-foreground">{{ t('productMappings.import.selectAll') }} ({{ upstreamProducts.length }}/{{ upstreamTotal }})</span>
+            <div v-else-if="visibleProducts.length === 0" class="px-6 py-12 text-center text-sm text-muted-foreground">{{ t(keyword || !catalogComplete ? 'productMappings.import.noMatches' : 'productMappings.import.noUpstreamProducts') }}</div>
+            <template v-else>
+              <div class="flex shrink-0 items-center gap-3 border-b border-border bg-muted/40 px-4 py-2.5">
+                <Checkbox :disabled="busy || !selectableProducts.length" :model-value="allSelected ? true : (selectedIds.length > 0 ? 'indeterminate' : false)" @update:model-value="toggleSelectAll" />
+                <span class="text-xs font-medium text-muted-foreground">{{ t('productMappings.import.selectAll') }} ({{ selectableProducts.length }})</span>
               </div>
-              <div class="divide-y divide-border max-h-[50vh] overflow-y-auto">
-                <div v-for="product in upstreamProducts" :key="product.id" class="transition-colors" :class="[selectedProductIds.has(product.id) ? 'bg-primary/5' : '', mappedUpstreamIds.has(product.id) ? 'opacity-50' : '']">
-                  <div class="flex items-center gap-3 px-4 py-3" :class="mappedUpstreamIds.has(product.id) ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-muted/20'" @click="toggleProduct(product.id)">
+              <div class="min-h-0 divide-y divide-border overflow-y-auto overscroll-contain">
+                <div v-for="product in visibleProducts" :key="product.id" class="transition-colors" :class="[selectedProductIds.has(product.id) ? 'bg-primary/5' : '', mappedUpstreamIds.has(product.id) ? 'opacity-50' : '']">
+                  <div class="flex items-center gap-3 px-4 py-3" :class="busy || !canImport(product.id) ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-muted/20'" @click="toggleProduct(product.id)">
                     <div @click.stop>
-                      <Checkbox :model-value="selectedProductIds.has(product.id)" :disabled="mappedUpstreamIds.has(product.id)" @update:model-value="() => toggleProduct(product.id)" />
+                      <Checkbox :model-value="selectedProductIds.has(product.id)" :disabled="busy || !canImport(product.id)" @update:model-value="() => toggleProduct(product.id)" />
                     </div>
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-2">
@@ -1250,7 +1268,8 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
                         <span class="shrink-0 inline-flex rounded-full border px-2 py-0.5 text-[10px]" :class="product.is_active ? 'text-emerald-700 border-emerald-200 bg-emerald-50' : 'text-muted-foreground border-border bg-muted/30'">
                           {{ product.is_active ? t('productMappings.status.active') : t('productMappings.status.inactive') }}
                         </span>
-                        <span v-if="mappedUpstreamIds.has(product.id)" class="shrink-0 inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] text-amber-700">
+                        <span v-if="pendingIds.has(product.id)" class="text-xs text-amber-600">{{ t('productMappings.import.pending') }}</span>
+                          <span v-else-if="mappedUpstreamIds.has(product.id)" class="shrink-0 inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] text-amber-700">
                           {{ t('productMappings.import.alreadyMapped') }}
                         </span>
                       </div>
@@ -1290,29 +1309,20 @@ onMounted(() => { fetchConnections(); fetchCategories(); fetchMappings() })
                     </div>
                   </div>
                 </div>
-                <div v-if="hasMoreUpstream" class="px-4 py-3 text-center border-t border-border/50">
-                  <button
-                    class="inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-xs font-medium text-primary hover:bg-primary/5 transition-colors disabled:opacity-50"
-                    :disabled="loadingMoreUpstream"
-                    @click="loadMoreUpstreamProducts"
-                  >
-                    {{ loadingMoreUpstream ? t('productMappings.import.loadingMore') : t('productMappings.import.loadMore', { remaining: upstreamTotal - upstreamProducts.length }) }}
-                  </button>
-                </div>
               </div>
-            </div>
+            </template>
           </div>
+        </div>
 
-          <!-- Footer: selected count + action buttons -->
-          <div class="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between">
-            <span v-if="selectedProductIds.size > 0" class="text-sm text-muted-foreground">{{ t('productMappings.import.selectedCount', { count: selectedProductIds.size }) }}</span>
-            <span v-else />
-            <div class="flex flex-col-reverse gap-3 sm:flex-row">
-              <Button variant="outline" class="w-full sm:w-auto" @click="closeImportModal">{{ t('admin.common.cancel') }}</Button>
-              <Button class="w-full sm:w-auto" :disabled="selectedProductIds.size === 0 || !importConnectionId || importing || categoryImporting" @click="handleBatchImport">
-                {{ importing ? t('productMappings.import.importingProgress', { done: importProgress.done, total: importProgress.total, success: importProgress.success }) : t('productMappings.import.submitBatch', { count: selectedProductIds.size }) }}
-              </Button>
-            </div>
+        <!-- Footer: selected count + action buttons -->
+        <div class="flex shrink-0 flex-col gap-2 border-t border-border pt-3 sm:flex-row sm:items-center sm:justify-between">
+          <span v-if="selectedIds.length > 0" class="text-sm text-muted-foreground">{{ t('productMappings.import.selectedCount', { count: selectedIds.length }) }}</span>
+          <span v-else />
+          <div class="flex flex-col-reverse gap-3 sm:flex-row">
+            <Button variant="outline" class="w-full sm:w-auto" :disabled="busy" @click="closeImportModal">{{ t('admin.common.cancel') }}</Button>
+            <Button class="w-full sm:w-auto" :disabled="selectedIds.length === 0 || !importConnectionId || busy" @click="handleBatchImport(selectedIds)">
+              {{ categoryImporting ? t('productMappings.import.importing') : importing ? t('productMappings.import.importingProgress', { done: importProgress.done, total: importProgress.total, success: importProgress.success }) : t('productMappings.import.submitBatch', { count: selectedIds.length }) }}
+            </Button>
           </div>
         </div>
       </DialogScrollContent>

@@ -654,15 +654,22 @@ export const adminAPI = {
   getProductMappings: (params?: Record<string, unknown>) => api.get('/admin/product-mappings', { params }),
   getProductMapping: (id: number) => api.get(`/admin/product-mappings/${id}`),
   importUpstreamProduct: (data: Record<string, unknown>) => api.post('/admin/product-mappings/import', data),
-  batchImportUpstreamProducts: (data: Record<string, unknown>) => api.post('/admin/product-mappings/batch-import', data),
+  batchImportUpstreamProducts: (data: {
+    import_batch_id: string
+    connection_id: number
+    upstream_product_ids: number[]
+    category_id?: number
+    auto_create_category: boolean
+    expected_upstream_category_id?: number
+  }) => api.post('/admin/product-mappings/batch-import', data),
   syncProductMapping: (id: number) => api.post(`/admin/product-mappings/${id}/sync`),
   updateProductMappingStatus: (id: number, data: { is_active: boolean }) => api.put(`/admin/product-mappings/${id}/status`, data),
   deleteProductMapping: (id: number) => api.delete(`/admin/product-mappings/${id}`),
   batchSyncProductMappings: (ids: number[]) => api.post('/admin/product-mappings/batch-sync', { ids }),
   batchUpdateProductMappingStatus: (ids: number[], isActive: boolean) => api.post('/admin/product-mappings/batch-status', { ids, is_active: isActive }),
   batchDeleteProductMappings: (ids: number[]) => api.post('/admin/product-mappings/batch-delete', { ids }),
-  getUpstreamProducts: (params?: Record<string, unknown>) => api.get('/admin/upstream-products', { params }),
-  getUpstreamCategories: (params: { connection_id: string }) => api.get('/admin/upstream-categories', { params }),
+  getUpstreamProducts: (params?: Record<string, unknown>, signal?: AbortSignal) => api.get('/admin/upstream-products', { params, signal }),
+  getUpstreamCategories: (params: { connection_id: string; catalog?: 1 }, signal?: AbortSignal) => api.get('/admin/upstream-categories', { params, signal }),
   getUpstreamCategoryCounts: (params: { connection_id: string }) => api.get('/admin/upstream-category-counts', { params }),
   batchImportByCategory: (data: Record<string, unknown>) => api.post('/admin/product-mappings/batch-import-by-category', data),
   // Procurement Orders

@@ -198,3 +198,54 @@ func TestDownloadImageRestrictsHostAndSize(t *testing.T) {
 		t.Fatal("oversized image must be rejected")
 	}
 }
+
+func TestCatalogPreviewSharesCooldownButReservesTransactionCapacity(t *testing.T) {
+	restore := SetRequestPacing(3, time.Hour)
+	defer restore()
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Retry-After", "65")
+			w.WriteHeader(429)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"categories":[]}`))
+	}))
+	defer server.Close()
+	conn := &siteconnectiondomain.Connection{BaseURL: server.URL}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for range 2 {
+		adapter := NewDujiaoNextAdapter(conn, t.TempDir())
+		_, err := adapter.ListCategories(WithCatalogPreview(ctx))
+		if cooldown, ok := err.(*PreviewCooldown); !ok || cooldown.Wait < 60*time.Second {
+			t.Fatalf("cooldown = %v", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatal("preview ignored shared cooldown")
+	}
+	if _, err := NewDujiaoNextAdapter(conn, t.TempDir()).ListCategories(ctx); err != nil || calls != 2 {
+		t.Fatalf("transaction blocked: %v", err)
+	}
+	p := &upstreamPacer{tokens: 2}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if p.wait(WithCatalogPreview(canceled)) == nil || p.tokens != 2 {
+		t.Fatal("preview depleted reserved tokens")
+	}
+}
+
+func TestPreviewDoesNotMultiplyRetries(t *testing.T) {
+	for status, want := range map[int]string{401: "auth", 403: "auth", 502: "gateway", 503: "gateway", 504: "gateway"} {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(status) }))
+		adapter := NewDujiaoNextAdapter(&siteconnectiondomain.Connection{BaseURL: server.URL}, t.TempDir())
+		_, err := adapter.ListProducts(WithCatalogPreview(context.Background()), ListProductsOpts{Page: 1, PageSize: 50})
+		server.Close()
+		if PreviewFailure(err) != want || calls != 1 {
+			t.Fatalf("status=%d got=%q calls=%d", status, PreviewFailure(err), calls)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package mappinghttp
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/dujiao-next/internal/i18n"
@@ -26,15 +27,16 @@ type ProductMappingService interface {
 	GetByID(id uint) (*mappingdomain.Mapping, error)
 	GetSKUMappings(mappingID uint) ([]mappingdomain.SKUMapping, error)
 	ImportUpstreamProductWithAutoCategory(connectionID, upstreamProductID, categoryID uint, slug string, autoCreateCategory bool, batchID string) (*mappingdomain.Mapping, error)
-	BatchImportUpstreamProducts(connectionID uint, upstreamProductIDs []uint, categoryID uint, autoCreateCategory bool, batchID string) ([]mappingapp.BatchUpstreamProductImportOutcome, error)
+	BatchImportUpstreamProducts(connectionID uint, upstreamProductIDs []uint, categoryID uint, autoCreateCategory bool, batchID string, expectedUpstreamCategoryID ...uint) ([]mappingapp.BatchUpstreamProductImportOutcome, error)
 	SyncProduct(mappingID uint) error
 	SetActive(id uint, active bool) error
 	Delete(id uint) error
+	ListCatalog(context.Context, uint, string, int, bool) (*mappingapp.CatalogPage, error)
 	ListUpstreamProducts(connectionID uint, page, pageSize int) (*upstream.ProductListResult, error)
 	GetMappedUpstreamIDs(connectionID uint) ([]uint, error)
-	ListUpstreamCategories(connectionID uint) ([]upstream.UpstreamCategory, bool, error)
+	ListUpstreamCategories(ctx context.Context, connectionID uint) ([]upstream.UpstreamCategory, bool, error)
 	ListUpstreamCategoryCounts(ctx context.Context, connectionID uint) (map[uint]int, int, error)
-	BatchImportByCategory(connectionID, upstreamCategoryID uint, autoCreateCategory bool, localCategoryID uint, batchID string) (*mappingapp.BatchImportByCategoryResult, error)
+	BatchImportByCategory(connectionID, upstreamCategoryID uint, autoCreateCategory bool, localCategoryID uint, batchID string, catalogVersion ...string) (*mappingapp.BatchImportByCategoryResult, error)
 }
 
 // AdminHandler 处理后台商品映射管理请求。
@@ -222,11 +224,12 @@ func (h *AdminHandler) ImportUpstreamProduct(c *gin.Context) {
 
 // BatchImportUpstreamProductRequest 批量导入上游商品请求
 type BatchImportUpstreamProductRequest struct {
-	ImportBatchID      string `json:"import_batch_id" binding:"omitempty,uuid4"`
-	ConnectionID       uint   `json:"connection_id" binding:"required"`
-	UpstreamProductIDs []uint `json:"upstream_product_ids" binding:"required,min=1"`
-	CategoryID         uint   `json:"category_id"`
-	AutoCreateCategory bool   `json:"auto_create_category"`
+	ImportBatchID              string `json:"import_batch_id" binding:"omitempty,uuid4"`
+	ConnectionID               uint   `json:"connection_id" binding:"required"`
+	UpstreamProductIDs         []uint `json:"upstream_product_ids" binding:"required,min=1"`
+	CategoryID                 uint   `json:"category_id"`
+	AutoCreateCategory         bool   `json:"auto_create_category"`
+	ExpectedUpstreamCategoryID *uint  `json:"expected_upstream_category_id"`
 }
 
 // BatchImportUpstreamProductResult 单个商品导入结果
@@ -238,6 +241,19 @@ type BatchImportUpstreamProductResult struct {
 	Error             string `json:"error,omitempty"`
 }
 
+func batchImportError(c *gin.Context, err error) string {
+	switch {
+	case errors.Is(err, mappingapp.ErrUpstreamCategoryChanged):
+		return i18n.T(i18n.ResolveLocale(c), "error.upstream_category_changed")
+	case errors.Is(err, mappingcontract.ErrUpstreamProductNotFound):
+		return i18n.T(i18n.ResolveLocale(c), "error.upstream_product_unavailable")
+	case errors.Is(err, categoryapp.ErrParentInvalid):
+		return i18n.T(i18n.ResolveLocale(c), "error.category_parent_invalid")
+	default:
+		return err.Error()
+	}
+}
+
 // BatchImportUpstreamProducts 批量导入上游商品
 func (h *AdminHandler) BatchImportUpstreamProducts(c *gin.Context) {
 	var req BatchImportUpstreamProductRequest
@@ -247,12 +263,17 @@ func (h *AdminHandler) BatchImportUpstreamProducts(c *gin.Context) {
 	}
 
 	batchID := importBatchID(req.ImportBatchID)
+	var expected []uint
+	if req.ExpectedUpstreamCategoryID != nil {
+		expected = []uint{*req.ExpectedUpstreamCategoryID}
+	}
 	outcomes, err := h.service.BatchImportUpstreamProducts(
 		req.ConnectionID,
 		req.UpstreamProductIDs,
 		req.CategoryID,
 		req.AutoCreateCategory,
 		batchID,
+		expected...,
 	)
 	if err != nil {
 		if errors.Is(err, siteconnectioncontract.ErrInvalid) {
@@ -277,10 +298,7 @@ func (h *AdminHandler) BatchImportUpstreamProducts(c *gin.Context) {
 		item := BatchImportUpstreamProductResult{UpstreamProductID: o.UpstreamProductID}
 		if o.Err != nil {
 			item.AlreadyExists = errors.Is(o.Err, mappingcontract.ErrMappingAlreadyExists)
-			item.Error = o.Err.Error()
-			if errors.Is(o.Err, categoryapp.ErrParentInvalid) {
-				item.Error = i18n.T(i18n.ResolveLocale(c), "error.category_parent_invalid")
-			}
+			item.Error = batchImportError(c, o.Err)
 		} else {
 			item.Success = true
 			item.LocalProductID = o.Mapping.LocalProductID
@@ -441,9 +459,25 @@ func (h *AdminHandler) ListUpstreamProducts(c *gin.Context) {
 		return
 	}
 
+	var result *upstream.ProductListResult
+	var catalog *mappingapp.CatalogPage
 	page, pageSize := ginutil.ParsePaginationWithKeys(c, "page", "page_size", 50)
-
-	result, err := h.service.ListUpstreamProducts(connectionID, page, pageSize)
+	if c.Query("mapped_only") == "1" {
+		catalog = &mappingapp.CatalogPage{}
+		catalog.MappedIDs, err = h.service.GetMappedUpstreamIDs(connectionID)
+	} else if c.Query("catalog") == "1" {
+		offset, parseErr := strconv.Atoi(c.DefaultQuery("offset", "0"))
+		if parseErr != nil || offset < 0 {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.bad_request", nil)
+			return
+		}
+		catalog, err = h.service.ListCatalog(c.Request.Context(), connectionID, c.Query("version"), offset, c.Query("refresh") == "1")
+		if err == nil && offset == 0 {
+			catalog.MappedIDs, err = h.service.GetMappedUpstreamIDs(connectionID)
+		}
+	} else {
+		result, err = h.service.ListUpstreamProducts(connectionID, page, pageSize)
+	}
 	if err != nil {
 		if errors.Is(err, siteconnectioncontract.ErrInvalid) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.connection_invalid", nil)
@@ -457,6 +491,10 @@ func (h *AdminHandler) ListUpstreamProducts(c *gin.Context) {
 		return
 	}
 
+	if catalog != nil {
+		response.Success(c, catalog)
+		return
+	}
 	// 查询已映射的上游商品 ID（仅首页时返回，避免重复查询）
 	var mappedIDs []uint
 	if page == 1 {
@@ -478,7 +516,12 @@ func (h *AdminHandler) ListUpstreamCategories(c *gin.Context) {
 		return
 	}
 
-	categories, supported, err := h.service.ListUpstreamCategories(connectionID)
+	ctx := c.Request.Context()
+	// 只有导入窗口的分类预览需要服从目录冷却，连接配置页面保留原来的重试策略。
+	if c.Query("catalog") == "1" {
+		ctx = upstream.WithCatalogPreview(ctx)
+	}
+	categories, supported, err := h.service.ListUpstreamCategories(ctx, connectionID)
 	if err != nil {
 		if errors.Is(err, siteconnectioncontract.ErrInvalid) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.connection_invalid", nil)
@@ -528,6 +571,7 @@ func (h *AdminHandler) ListUpstreamCategoryCounts(c *gin.Context) {
 
 // BatchImportByCategoryRequest 按分类批量导入请求
 type BatchImportByCategoryRequest struct {
+	CatalogVersion     string `json:"catalog_version" binding:"omitempty,uuid4"`
 	ImportBatchID      string `json:"import_batch_id" binding:"omitempty,uuid4"`
 	ConnectionID       uint   `json:"connection_id" binding:"required"`
 	UpstreamCategoryID uint   `json:"upstream_category_id"` // 0 表示上游「未分类」商品
@@ -549,8 +593,13 @@ func (h *AdminHandler) BatchImportByCategory(c *gin.Context) {
 		req.AutoCreateCategory,
 		req.LocalCategoryID,
 		importBatchID(req.ImportBatchID),
+		req.CatalogVersion,
 	)
 	if err != nil {
+		if errors.Is(err, mappingapp.ErrCatalogIncomplete) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.catalog_incomplete", nil)
+			return
+		}
 		if errors.Is(err, categoryapp.ErrParentInvalid) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.category_parent_invalid", nil)
 			return
@@ -575,5 +624,10 @@ func (h *AdminHandler) BatchImportByCategory(c *gin.Context) {
 		return
 	}
 
+	for i, item := range result.Errors {
+		if item.Cause != nil {
+			result.Errors[i].Error = batchImportError(c, item.Cause)
+		}
+	}
 	response.Success(c, result)
 }

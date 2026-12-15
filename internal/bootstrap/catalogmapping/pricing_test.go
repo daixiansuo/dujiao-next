@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1014,14 +1015,17 @@ func TestSyncOldSnapshotCannotOverwriteNewPurchaseRejection(t *testing.T) {
 	}
 }
 
-// 模拟 CEOACC 的实际限制：超过 50 直接返回 400，不替客户端裁剪分页大小。
-// 分类统计、回填与导入必须沿用相同的同步设置，避免只有库存任务修好了分页。
-func TestUpstreamFullScansUseConfiguredPageSize(t *testing.T) {
+// 手动导入和分类统计固定从 50 开始，只有分类加价回填沿用同步设置。
+func TestUpstreamFullScansIsolateImportPageSize(t *testing.T) {
 	restorePacing := upstream.SetRequestPacing(0, 0)
 	defer restorePacing()
-	for _, pageSize := range []int{30, 50} {
+	for _, pageSize := range []int{10, 30, 50, 100, 200} {
 		for _, entry := range []string{"category counts", "category import", "batch selected import", "markup category backfill"} {
 			t.Run(fmt.Sprintf("page_size=%d/%s", pageSize, entry), func(t *testing.T) {
+				wantSize := 50
+				if entry == "markup category backfill" {
+					wantSize = pageSize
+				}
 				products := make([]upstream.UpstreamProduct, 55)
 				for i := range products {
 					products[i] = upstream.UpstreamProduct{
@@ -1037,14 +1041,14 @@ func TestUpstreamFullScansUseConfiguredPageSize(t *testing.T) {
 						lists.Add(1)
 						size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
 						page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-						if size > 50 || size < 1 || page < 1 {
+						if size > wantSize || size < 1 || page < 1 {
 							rejected.Add(1)
 							w.WriteHeader(http.StatusBadRequest)
 							_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_message": "分页参数无效"})
 							return
 						}
-						if size != pageSize {
-							t.Errorf("request page_size = %d, want configured %d", size, pageSize)
+						if size != wantSize {
+							t.Errorf("request page_size = %d, want %d", size, wantSize)
 						}
 						start, end := (page-1)*size, page*size
 						if start > len(products) {
@@ -1106,10 +1110,7 @@ func TestUpstreamFullScansUseConfiguredPageSize(t *testing.T) {
 						t.Fatalf("category not backfilled: %+v", got)
 					}
 				}
-				wantLists := int32(2)
-				if entry == "batch selected import" {
-					wantLists++
-				}
+				wantLists := int32((len(products) + wantSize - 1) / wantSize)
 				if rejected.Load() != 0 || details.Load() != 0 || lists.Load() != wantLists {
 					t.Fatalf("list calls = %d, want %d; rejected = %d detail calls = %d", lists.Load(), wantLists, rejected.Load(), details.Load())
 				}
@@ -1194,5 +1195,189 @@ func TestScheduledSyncRestoresSaleForOnlyRecoveredOperatorEnabledSKUs(t *testing
 	}
 	if err := store.CheckCachedUpstreamPurchasable(purchase, false); err != nil {
 		t.Fatalf("resumed purchase = %v", err)
+	}
+}
+
+func TestCatalogAdaptsPageLimitAndImportsFreshDetail(t *testing.T) {
+	var lists, details atomic.Int32
+	svc, db, mapping, _ := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		p := availabilityProduct(2)
+		p.ID = 991
+		p.CategoryID = 9
+		p.Slug = "catalog-test"
+		p.Title = jsonmap.JSON{"zh-CN": "目录商品"}
+		p.SKUs[0].ID = 992
+		switch r.URL.Path {
+		case "/api/v1/upstream/products":
+			lists.Add(1)
+			if r.URL.Query().Get("page_size") != "25" {
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"error_message":"分页参数无效"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "total": 1, "items": []upstream.UpstreamProduct{p}})
+		case "/api/v1/upstream/products/991":
+			details.Add(1)
+			p.PriceAmount = "19.00"
+			p.SKUs[0].PriceAmount = "19.00"
+			p.SKUs[0].StockQuantity = 17
+			writeAvailabilityProduct(w, p)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	svc.SetSettings(availabilitySettingsProvider{pageSize: 50})
+	first, err := svc.ListCatalog(context.Background(), mapping.ConnectionID, "", 0, false)
+	if err != nil || !first.Complete || lists.Load() != 2 {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+	page, err := svc.ListCatalog(context.Background(), mapping.ConnectionID, "", 0, true)
+	if err != nil || !page.Complete || lists.Load() != 3 {
+		t.Fatalf("limit not remembered: %+v %v", page, err)
+	}
+	result, err := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1, "eee85072-ea21-49ef-963b-04b8dd860847", page.Version)
+	if err != nil || result.CreatedCount != 1 || len(result.MappedIDs) != 1 || result.MappedIDs[0] != 991 || details.Load() != 1 || lists.Load() != 3 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	var sku mappingdomain.SKUMapping
+	if err := db.Where("upstream_sku_id = ?", 992).First(&sku).Error; err != nil || sku.UpstreamStock != 17 || !sku.UpstreamPrice.Decimal.Equal(decimal.NewFromInt(19)) {
+		t.Fatalf("stale SKU: %+v %v", sku, err)
+	}
+}
+
+const reviewBatchID = "eee85072-ea21-49ef-963b-04b8dd860847"
+
+func batchReviewProduct(id uint) upstream.UpstreamProduct {
+	p := availabilityProduct(5)
+	p.ID, p.CategoryID, p.SKUs[0].ID = id, 9, id+1000
+	p.Title = jsonmap.JSON{"zh-CN": "批量复核商品"}
+	p.Slug = fmt.Sprintf("batch-review-%d", id)
+	return p
+}
+
+// 一个完整页中有两个商品，其中一个在已有映射中。只需复核另一个，不能再扫全站。
+func TestBatchImportCategoryReviewsPendingOnly(t *testing.T) {
+	var lists, details atomic.Int32
+	svc, _, mapping, _ := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/upstream/products":
+			lists.Add(1)
+			listProductsHandler([]upstream.UpstreamProduct{batchReviewProduct(102), batchReviewProduct(101)}, true)(w, r)
+		case "/api/v1/upstream/products/102":
+			details.Add(1)
+			writeAvailabilityProduct(w, batchReviewProduct(102))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	page, err := svc.ListCatalog(context.Background(), mapping.ConnectionID, "", 0, false)
+	if err != nil || !page.Complete {
+		t.Fatalf("catalog=%+v err=%v", page, err)
+	}
+	for _, existing := range []int{1, 2} {
+		result, err := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1, reviewBatchID, page.Version)
+		if err != nil || result.Total != 2 || result.SuccessCount != 2 || result.ExistingCount != existing || result.CreatedCount != 2-existing || result.ImportBatchID != reviewBatchID || !slices.Equal(result.MappedIDs, []uint{102, 101}) || len(result.Errors) != 0 {
+			t.Fatalf("existing=%d result=%+v err=%v", existing, result, err)
+		}
+	}
+	if _, err := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1, reviewBatchID, "stale"); !errors.Is(err, mappingapp.ErrCatalogIncomplete) {
+		t.Fatalf("stale version accepted: %v", err)
+	}
+	if lists.Load() != 1 || details.Load() != 1 {
+		t.Fatalf("lists=%d details=%d", lists.Load(), details.Load())
+	}
+}
+
+// 同样的分类数量不代表范围相同。即使被替换的是已映射商品，也必须拒绝整批写入。
+func TestBatchImportCategoryValidatesOriginalScope(t *testing.T) {
+	var lists atomic.Int32
+	svc, _, mapping, _ := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		products := []upstream.UpstreamProduct{batchReviewProduct(101), batchReviewProduct(102), batchReviewProduct(103)}
+		if lists.Add(1) > 1 {
+			products[0] = batchReviewProduct(104)
+		}
+		listProductsHandler(products, true)(w, r)
+	})
+	page, err := svc.ListCatalog(context.Background(), mapping.ConnectionID, "", 0, false)
+	if err != nil || !page.Complete {
+		t.Fatalf("catalog=%+v err=%v", page, err)
+	}
+	result, err := svc.BatchImportByCategory(mapping.ConnectionID, 9, false, 1, reviewBatchID, page.Version)
+	if !errors.Is(err, mappingapp.ErrCatalogIncomplete) || result != nil || lists.Load() != 2 {
+		t.Fatalf("result=%+v err=%v lists=%d", result, err, lists.Load())
+	}
+	ids, err := svc.GetMappedUpstreamIDs(mapping.ConnectionID)
+	if err != nil || !slices.Equal(ids, []uint{101}) {
+		t.Fatalf("ids=%v err=%v", ids, err)
+	}
+}
+
+func TestBatchImportSelectedScanChecksCategoryAndAvailability(t *testing.T) {
+	defer upstream.SetRequestPacing(0, 0)()
+	ids := make([]uint, 50)
+	products := make([]upstream.UpstreamProduct, 49)
+	for i := range ids {
+		ids[i] = uint(500 + i)
+		if i < len(products) {
+			products[i] = batchReviewProduct(ids[i])
+			products[i].CategoryID = 10
+		}
+	}
+	products[0].CategoryID = 9
+	products[0].IsActive = false
+	var lists, details atomic.Int32
+	svc, _, mapping, _ := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/upstream/products":
+			lists.Add(1)
+			listProductsHandler(products, true)(w, r)
+		case "/api/v1/upstream/products/549":
+			details.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": "product_deleted"})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	results, err := svc.BatchImportUpstreamProducts(mapping.ConnectionID, ids, 1, false, reviewBatchID, 9)
+	if err != nil || len(results) != len(ids) || lists.Load() != 1 || details.Load() != 1 {
+		t.Fatalf("results=%d err=%v lists=%d details=%d", len(results), err, lists.Load(), details.Load())
+	}
+	for i, result := range results {
+		want := mappingapp.ErrUpstreamCategoryChanged
+		if i == 0 || i == len(results)-1 {
+			want = mappingcontract.ErrUpstreamProductNotFound
+		}
+		if result.Mapping != nil || !errors.Is(result.Err, want) {
+			t.Fatalf("id=%d got=%+v want=%v", ids[i], result, want)
+		}
+	}
+}
+
+func TestBatchImportSelectedMixedOutcomes(t *testing.T) {
+	svc, _, mapping, _ := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/upstream/products/102":
+			moved := batchReviewProduct(102)
+			moved.CategoryID = 10
+			writeAvailabilityProduct(w, moved)
+		case "/api/v1/upstream/products/103":
+			writeAvailabilityProduct(w, batchReviewProduct(103))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	results, err := svc.BatchImportUpstreamProducts(mapping.ConnectionID, []uint{101, 102, 103}, 1, false, reviewBatchID, 9)
+	if err != nil || len(results) != 3 || !errors.Is(results[0].Err, mappingcontract.ErrMappingAlreadyExists) ||
+		!errors.Is(results[1].Err, mappingapp.ErrUpstreamCategoryChanged) || results[2].Err != nil || results[2].Mapping == nil {
+		t.Fatalf("results=%+v err=%v", results, err)
+	}
+	ids, err := svc.GetMappedUpstreamIDs(mapping.ConnectionID)
+	slices.Sort(ids)
+	if err != nil || !slices.Equal(ids, []uint{101, 103}) {
+		t.Fatalf("ids=%v err=%v", ids, err)
 	}
 }

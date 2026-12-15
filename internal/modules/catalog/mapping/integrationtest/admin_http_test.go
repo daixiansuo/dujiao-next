@@ -20,6 +20,7 @@ import (
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/i18n"
 	categorygormstore "github.com/dujiao-next/internal/modules/catalog/category/infrastructure/gormstore"
 	mappingapp "github.com/dujiao-next/internal/modules/catalog/mapping/application"
 	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
@@ -600,5 +601,56 @@ func TestBatchImportUsesCategoryMarkupWithParentInheritance(t *testing.T) {
 	}
 	if mapping.UpstreamCategoryID != 10 {
 		t.Fatalf("expected mapping upstream category 10, got %d", mapping.UpstreamCategoryID)
+	}
+}
+
+// 显式 0 必须约束为未分类，不能和旧客户端未传字段混淆。
+func TestBatchImportExpectedCategorySkipsUnavailable(t *testing.T) {
+	h, db, connectionID, cleanup := setupAdminHandlerTest(t, func(w http.ResponseWriter, r *http.Request) {
+		p := upstream.UpstreamProduct{ID: 101, CategoryID: 9, IsActive: true, SKUs: []upstream.UpstreamSKU{}}
+		switch r.URL.Path {
+		case "/api/v1/upstream/products/101":
+		case "/api/v1/upstream/products/102":
+			p.ID, p.IsActive = 102, false
+		case "/api/v1/upstream/products/103":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": "product_deleted"})
+			return
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "product": p})
+	})
+	defer cleanup()
+	for i, locale := range []string{"zh-CN", "zh-TW", "en-US"} {
+		body := fmt.Sprintf(`{"connection_id":%d,"upstream_product_ids":[101,102,103],"expected_upstream_category_id":%d,"category_id":1}`, connectionID, i)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/product-mappings/batch-import", strings.NewReader(body))
+		c.Request.Header.Set("X-Lang", locale)
+		h.BatchImportUpstreamProducts(c)
+		var resp struct {
+			Data struct {
+				Results []mappinghttp.BatchImportUpstreamProductResult `json:"results"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK || len(resp.Data.Results) != 3 {
+			t.Fatalf("response=%s err=%v", w.Body.String(), err)
+		}
+		for j, item := range resp.Data.Results {
+			key := "error.upstream_product_unavailable"
+			if j == 0 {
+				key = "error.upstream_category_changed"
+			}
+			if item.Success || item.AlreadyExists || item.Error != i18n.T(locale, key) || item.Error == key {
+				t.Fatalf("locale=%s result=%+v", locale, item)
+			}
+		}
+	}
+	var count int64
+	if err := db.Model(&mappingdomain.Mapping{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("mappings=%d err=%v", count, err)
 	}
 }

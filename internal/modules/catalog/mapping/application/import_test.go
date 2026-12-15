@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"github.com/dujiao-next/internal/constants"
+	siteconnectiondomain "github.com/dujiao-next/internal/modules/siteconnection/domain"
+	"sync"
 	"testing"
 	"time"
 
@@ -258,5 +260,217 @@ func TestConvertWholesaleRetainsExistingValidationAfterPercentRounding(t *testin
 		if len(got) != 0 {
 			t.Fatalf("mode %q: expected rounded equal tiers to remain invalid, got %+v", mode, got)
 		}
+	}
+}
+
+type catalogProvider struct{ adapter upstream.Adapter }
+
+func (p catalogProvider) GetByID(id uint) (*siteconnectiondomain.Connection, error) {
+	return &siteconnectiondomain.Connection{ID: id}, nil
+}
+func (p catalogProvider) GetAdapter(*siteconnectiondomain.Connection) (upstream.Adapter, error) {
+	return p.adapter, nil
+}
+
+func TestCatalogSharesPagesAndCounts(t *testing.T) {
+	a := &pagedProductsAdapter{total: 13, clampPageSize: 5}
+	s := &Service{connections: catalogProvider{a}}
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			page, err := s.ListCatalog(ctx, 1, "", 0, false)
+			if err != nil || len(page.Items) != 5 || page.Complete {
+				t.Errorf("first page: %+v %v", page, err)
+			}
+		})
+	}
+	wg.Wait()
+	if a.calls != 1 {
+		t.Fatalf("first page fetched %d times", a.calls)
+	}
+	first, _ := s.ListCatalog(ctx, 1, "", 0, false)
+	if _, _, err := s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, first.Version); !errors.Is(err, ErrCatalogIncomplete) {
+		t.Fatal("partial catalog accepted")
+	}
+	counts, n, err := s.ListUpstreamCategoryCounts(ctx, 1)
+	if err != nil || n != 13 || counts[1] != 5 || a.calls != 3 {
+		t.Fatalf("counts=%v n=%d calls=%d err=%v", counts, n, a.calls, err)
+	}
+	delta, _ := s.ListCatalog(ctx, 1, first.Version, 5, false)
+	if !delta.Complete || len(delta.Items) != 8 || a.calls != 3 {
+		t.Fatal("did not reuse cached delta")
+	}
+	next, _ := s.ListCatalog(ctx, 1, "", 0, true)
+	stale, _ := s.ListCatalog(ctx, 1, first.Version, 5, false)
+	if next.Version == first.Version || !stale.Incomplete || a.calls != 4 {
+		t.Fatal("refresh did not invalidate old cursor")
+	}
+	s.catalogs.entries[1].expires = time.Now().Add(-time.Second)
+	expired, _ := s.ListCatalog(ctx, 1, next.Version, 5, false)
+	if !expired.Incomplete {
+		t.Fatal("expired cursor accepted")
+	}
+}
+
+type catalogPageFunc struct {
+	upstream.Adapter
+	list func(upstream.ListProductsOpts) (*upstream.ProductListResult, error)
+}
+
+func (a catalogPageFunc) ListProducts(_ context.Context, opts upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+	return a.list(opts)
+}
+
+func TestCatalogTimeoutKeepsCursorForRetry(t *testing.T) {
+	calls := 0
+	a := catalogPageFunc{list: func(o upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+		calls++
+		if calls == 2 {
+			return nil, context.DeadlineExceeded
+		}
+		return &upstream.ProductListResult{Total: 2, Items: []upstream.UpstreamProduct{{ID: uint(o.Page)}}}, nil
+	}}
+	s := &Service{connections: catalogProvider{a}}
+	ctx := context.Background()
+	first, err := s.ListCatalog(ctx, 1, "", 0, false)
+	if err != nil || len(first.Items) != 1 {
+		t.Fatalf("first page: %+v %v", first, err)
+	}
+	wait, err := s.ListCatalog(ctx, 1, first.Version, 1, false)
+	if err != nil || wait.RetryReason != "timeout" || wait.RetryAfter <= 0 || wait.Version != first.Version || len(wait.Items) != 0 || wait.Total != 2 || wait.Incomplete || wait.Complete {
+		t.Fatalf("timeout: %+v %v", wait, err)
+	}
+	last, err := s.ListCatalog(ctx, 1, first.Version, 1, false)
+	if err != nil || !last.Complete || len(last.Items) != 1 || last.Items[0].ID != 2 || calls != 3 {
+		t.Fatalf("retry: %+v %v calls=%d", last, err, calls)
+	}
+}
+
+func TestCatalogRejectsInconsistentPagination(t *testing.T) {
+	for name, last := range map[string]upstream.ProductListResult{
+		"empty": {Total: 2}, "repeated": {Total: 2, Items: []upstream.UpstreamProduct{{ID: 1}}}, "changed": {Total: 3, Items: []upstream.UpstreamProduct{{ID: 2}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := catalogPageFunc{list: func(o upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+				if o.Page == 1 {
+					return &upstream.ProductListResult{Total: 2, Items: []upstream.UpstreamProduct{{ID: 1}}}, nil
+				}
+				return &last, nil
+			}}
+			s := &Service{connections: catalogProvider{a}}
+			_, _, err := s.ListUpstreamCategoryCounts(context.Background(), 1)
+			if !errors.Is(err, ErrCatalogIncomplete) {
+				t.Fatalf("partial count accepted: %v", err)
+			}
+			if _, _, err = s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, ""); !errors.Is(err, ErrCatalogIncomplete) {
+				t.Fatal("legacy import accepted a partial scan")
+			}
+		})
+	}
+}
+
+// 预览逐页推进时，变动版本即使去重后凑齐最新总数，也不能变成完整分类。
+func TestCatalogPreviewDriftKeepsBrowsingWithoutAuthorizingImport(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		initial, current int
+		second           uint
+		reason           string
+	}{
+		{"added", 4, 6, 3, "total_changed"}, {"removed", 8, 6, 3, "total_changed"}, {"overlap", 6, 6, 2, "duplicate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			a := catalogPageFunc{list: func(o upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+				calls++
+				total := tc.current
+				id := uint(5)
+				switch o.Page {
+				case 1:
+					total = tc.initial
+					id = 1
+				case 2:
+					id = tc.second
+				case 3:
+				default:
+					t.Fatalf("unexpected page %d", o.Page)
+				}
+				return &upstream.ProductListResult{Page: o.Page, PageSize: 2, Total: total, Items: []upstream.UpstreamProduct{{ID: id}, {ID: id + 1}}}, nil
+			}}
+			s := &Service{connections: catalogProvider{a}}
+			ctx := context.Background()
+			first, err := s.ListCatalog(ctx, 1, "", 0, false)
+			if err != nil || first.Page != 1 || len(first.Items) != 2 {
+				t.Fatalf("first=%+v err=%v", first, err)
+			}
+			mid, err := s.ListCatalog(ctx, 1, first.Version, 2, false)
+			if err != nil || !mid.Changed || mid.Incomplete || mid.Complete || mid.Total != tc.current || mid.Reason != tc.reason || mid.Items[0].ID != 3 {
+				t.Fatalf("mid=%+v err=%v", mid, err)
+			}
+			last, err := s.ListCatalog(ctx, 1, first.Version, 2+len(mid.Items), false)
+			if err != nil || last.Complete || !last.Incomplete || !last.Changed || last.Page != 3 || len(last.Items) != 2 {
+				t.Fatalf("last=%+v err=%v", last, err)
+			}
+			if _, _, err := s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, first.Version); !errors.Is(err, ErrCatalogIncomplete) {
+				t.Fatal("changed catalog used for category import")
+			}
+			if _, _, err := s.ListUpstreamCategoryCounts(ctx, 1); !errors.Is(err, ErrCatalogIncomplete) || calls != 3 {
+				t.Fatalf("changed catalog counted: %v, calls=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestCatalogPreviewPageSizeIsIndependent(t *testing.T) {
+	for _, configured := range []int{10, 100, 200} {
+		a := catalogPageFunc{list: func(o upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+			if o.PageSize != 50 {
+				t.Fatalf("configured=%d preview=%d", configured, o.PageSize)
+			}
+			return &upstream.ProductListResult{Total: 0}, nil
+		}}
+		s := &Service{connections: catalogProvider{a}, settings: scanPageSettingsProvider{pageSize: configured}}
+		page, err := s.ListCatalog(context.Background(), 1, "", 0, false)
+		if err != nil || !page.Complete || s.upstreamScanPageSize() != configured {
+			t.Fatalf("page=%+v err=%v", page, err)
+		}
+	}
+}
+
+func TestCatalogPreviewStopsOnBrokenPagination(t *testing.T) {
+	for reason, result := range map[string]upstream.ProductListResult{
+		"invalid_page": {Total: 3, Page: 1}, "page_size_changed": {Total: 3, PageSize: 20}, "repeated_page": {Total: 3, Items: []upstream.UpstreamProduct{{ID: 1}}}, "empty_page": {Total: 3}, "invalid_response": {Total: 3, Items: []upstream.UpstreamProduct{{ID: 0}}},
+	} {
+		t.Run(reason, func(t *testing.T) {
+			a := catalogPageFunc{list: func(o upstream.ListProductsOpts) (*upstream.ProductListResult, error) { return &result, nil }}
+			scan := catalogScan{preview: true, size: 10, total: 3, page: 1, seen: map[uint]bool{1: true}}
+			_, err := scan.next(context.Background(), a)
+			if err != nil || !scan.invalid || scan.complete || scan.reason != reason {
+				t.Fatalf("scan=%+v err=%v", scan, err)
+			}
+		})
+	}
+	scan := catalogScan{preview: true, size: 1, total: 2000, page: maxUpstreamProductPages - 1, seen: map[uint]bool{}}
+	if _, err := scan.next(context.Background(), &endlessProductsAdapter{}); err != nil || scan.reason != "max_pages" || !scan.invalid {
+		t.Fatalf("scan=%+v err=%v", scan, err)
+	}
+}
+
+type catalogCategoryAdapter struct{ upstream.Adapter }
+
+func (catalogCategoryAdapter) ListCategories(ctx context.Context) (*upstream.CategoryListResult, error) {
+	if ctx.Err() == nil {
+		return nil, errors.New("missing parent cancellation")
+	}
+	return nil, ctx.Err()
+}
+
+func TestCatalogCategoriesHonorRequestCancellation(t *testing.T) {
+	s := &Service{connections: catalogProvider{catalogCategoryAdapter{}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := s.ListUpstreamCategories(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("category request ignored cancellation: %v", err)
 	}
 }

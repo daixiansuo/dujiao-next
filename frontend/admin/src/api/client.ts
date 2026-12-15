@@ -29,6 +29,7 @@ const redirectToLogin = () => {
 const isLoginEndpoint = (url: string) => /\/admin\/login(?:\/|$)/.test(url)
 
 export interface RequestOptions {
+  signal?: AbortSignal
   // 由调用页面组合完整业务提示时关闭通用 toast，错误仍然向上传递。
   skipErrorNotification?: boolean
   params?: Record<string, any>
@@ -126,7 +127,10 @@ async function request(method: string, path: string, bodyOrOptions?: any, option
   }
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeout)
+  const abort = () => controller.abort()
+  if (opts.signal?.aborted) abort()
+  opts.signal?.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(abort, timeout)
 
   let response: Response
   try {
@@ -137,10 +141,12 @@ async function request(method: string, path: string, bodyOrOptions?: any, option
       signal: controller.signal,
     })
   } catch (err: any) {
+    if (opts.signal?.aborted) throw err
     const message = t(err?.name === 'AbortError' ? 'common.api.timeout' : 'common.api.networkError')
     return rejectRequest(message)
   } finally {
     clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', abort)
   }
 
   // Blob response

@@ -58,9 +58,10 @@ func SetRequestPacing(burst int, interval time.Duration) (restore func()) {
 // GetAdapter 每次调用都会新建适配器实例，节流状态挂在实例上会随每次调用重置，
 // 批量导入时就起不到限流作用，所以按远端身份共享。
 type upstreamPacer struct {
-	mu     sync.Mutex
-	tokens float64
-	last   time.Time
+	mu           sync.Mutex
+	tokens       float64
+	last         time.Time
+	previewUntil time.Time
 }
 
 var (
@@ -79,14 +80,56 @@ func pacerFor(key string) *upstreamPacer {
 	return p
 }
 
+type previewKey struct{}
+
+// WithCatalogPreview 让目录预览共用现有令牌桶，但为库存校验、采购等保留突发额度。
+func WithCatalogPreview(ctx context.Context) context.Context {
+	return context.WithValue(ctx, previewKey{}, true)
+}
+
+// PreviewCooldown 由浏览端等待，避免长时间占用请求或锁。
+type PreviewCooldown struct{ Wait time.Duration }
+
+func (e *PreviewCooldown) Error() string { return "upstream catalog rate limited" }
+
+func (p *upstreamPacer) coolPreview(wait time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until := time.Now().Add(wait)
+	if until.After(p.previewUntil) {
+		p.previewUntil = until
+	}
+}
+
+// 仅明确的分页大小错误允许降级，鉴权和普通业务错误不重试。
+func IsPageSizeRejected(err error) bool {
+	var e *upstreamHTTPError
+	if !errors.As(err, &e) || (e.Status != 400 && e.Status != 422) {
+		return false
+	}
+	text := strings.ToLower(e.Code + " " + e.Message + " " + e.Body)
+	return strings.Contains(text, "page_size") || strings.Contains(text, "pagesize") || strings.Contains(text, "page size") || strings.Contains(text, "每页条数") || strings.Contains(text, "分页参数") || strings.Contains(text, "分頁參數") || strings.Contains(text, "invalid_pagination")
+}
+
 // wait 取一个令牌，必要时阻塞到令牌可用。上游已经限流时由重试逻辑兜底。
 func (p *upstreamPacer) wait(ctx context.Context) error {
-	if upstreamRequestInterval <= 0 || upstreamRequestBurst <= 0 {
-		return nil
+	preview, _ := ctx.Value(previewKey{}).(bool)
+	required := 1.0
+	if preview {
+		required += float64(min(2, max(0, upstreamRequestBurst-1)))
 	}
 	for {
 		p.mu.Lock()
 		now := time.Now()
+		if preview && now.Before(p.previewUntil) {
+			wait := p.previewUntil.Sub(now)
+			p.mu.Unlock()
+			return &PreviewCooldown{Wait: wait}
+		}
+		if upstreamRequestInterval <= 0 || upstreamRequestBurst <= 0 {
+			p.mu.Unlock()
+			return nil
+		}
 		if p.last.IsZero() {
 			p.last = now
 		}
@@ -95,12 +138,12 @@ func (p *upstreamPacer) wait(ctx context.Context) error {
 			p.tokens = float64(upstreamRequestBurst)
 		}
 		p.last = now
-		if p.tokens >= 1 {
+		if p.tokens >= required {
 			p.tokens--
 			p.mu.Unlock()
 			return nil
 		}
-		wait := time.Duration((1 - p.tokens) * float64(upstreamRequestInterval))
+		wait := time.Duration((required - p.tokens) * float64(upstreamRequestInterval))
 		p.mu.Unlock()
 
 		timer := time.NewTimer(wait)
@@ -461,6 +504,7 @@ func (a *DujiaoNextAdapter) doRequest(ctx context.Context, method, path string, 
 	}
 
 	pacer := pacerFor(a.baseURL + "|" + a.apiKey)
+	preview, _ := ctx.Value(previewKey{}).(bool)
 
 	for attempt := 1; ; attempt++ {
 		if err := pacer.wait(ctx); err != nil {
@@ -489,7 +533,7 @@ func (a *DujiaoNextAdapter) doRequest(ctx context.Context, method, path string, 
 
 		resp, err := a.client.Do(req)
 		if err != nil {
-			if retryUpstreamRead(ctx, method, path, attempt, err) {
+			if !preview && retryUpstreamRead(ctx, method, path, attempt, err) {
 				continue
 			}
 			return fmt.Errorf("send request: %w", err)
@@ -497,7 +541,7 @@ func (a *DujiaoNextAdapter) doRequest(ctx context.Context, method, path string, 
 		respBody, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if readErr != nil {
-			if retryUpstreamRead(ctx, method, path, attempt, readErr) {
+			if !preview && retryUpstreamRead(ctx, method, path, attempt, readErr) {
 				continue
 			}
 			return fmt.Errorf("read response: %w", readErr)
@@ -506,6 +550,9 @@ func (a *DujiaoNextAdapter) doRequest(ctx context.Context, method, path string, 
 		if resp.StatusCode == http.StatusOK {
 			if result != nil {
 				if err := json.Unmarshal(respBody, result); err != nil {
+					if preview {
+						return fmt.Errorf("%w: malformed JSON", ErrUpstreamInvalidResponse)
+					}
 					return fmt.Errorf("unmarshal response: %w", err)
 				}
 			}
@@ -517,7 +564,15 @@ func (a *DujiaoNextAdapter) doRequest(ctx context.Context, method, path string, 
 			"method", method, "path", path,
 			"status", resp.StatusCode, "attempt", attempt, "error_code", extractUpstreamErrorCode(responseErr))
 
-		if attempt < maxRequestAttempts && shouldRetryUpstream(resp.StatusCode, method) {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			wait := max(time.Second, retryDelay(resp, attempt))
+			pacer.coolPreview(wait)
+			if preview {
+				return &PreviewCooldown{Wait: wait}
+			}
+		}
+		// 预览由浏览端统一计数、退避，避免嵌套重试长时间占用目录锁。
+		if !preview && attempt < maxRequestAttempts && shouldRetryUpstream(resp.StatusCode, method) {
 			wait := upstreamRetryWait(resp, attempt)
 			// 剩余期限不够等待时，这次重试注定等不到，直接返回上游错误：
 			// 否则下单库存校验、采购单巡检这类短期限调用会被无谓地拖到超时。
@@ -535,19 +590,44 @@ func (a *DujiaoNextAdapter) doRequest(ctx context.Context, method, path string, 
 	}
 }
 
-// retryUpstreamRead 仅对幂等读取的暂态传输错误重试。采购 POST 的网络超时
-// 可能发生在上游已扣款之后，不能套用读取重试；调用方的总期限也不能被重试延长。
-func retryUpstreamRead(ctx context.Context, method, path string, attempt int, err error) bool {
-	if attempt >= maxRequestAttempts || (method != http.MethodGet && method != http.MethodHead) || ctx.Err() != nil {
-		return false
+// PreviewFailure 只向目录返回可公开的原因，不传递上游错误正文。
+func PreviewFailure(err error) string {
+	var responseErr *upstreamHTTPError
+	if errors.As(err, &responseErr) {
+		switch responseErr.Status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return "auth"
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return "gateway"
+		}
 	}
+	var networkErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
+		return "timeout"
+	}
+	if transientReadError(err) {
+		return "gateway"
+	}
+	return ""
+}
+
+func transientReadError(err error) bool {
 	var networkErr net.Error
 	transient := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE)
 	if errors.As(err, &networkErr) {
 		transient = transient || networkErr.Timeout() || networkErr.Temporary()
 	}
-	if !transient {
+	return transient
+}
+
+// retryUpstreamRead 仅对幂等读取的暂态传输错误重试。采购 POST 的网络超时
+// 可能发生在上游已扣款之后，不能套用读取重试；调用方的总期限也不能被重试延长。
+func retryUpstreamRead(ctx context.Context, method, path string, attempt int, err error) bool {
+	if attempt >= maxRequestAttempts || (method != http.MethodGet && method != http.MethodHead) || ctx.Err() != nil {
+		return false
+	}
+	if !transientReadError(err) {
 		return false
 	}
 	wait := time.Duration(attempt) * time.Second
@@ -588,16 +668,19 @@ func shouldRetryUpstream(status int, method string) bool {
 }
 
 func upstreamRetryWait(resp *http.Response, attempt int) time.Duration {
-	wait := time.Duration(attempt) * time.Second
-	if header := strings.TrimSpace(resp.Header.Get("Retry-After")); header != "" {
-		if seconds, err := strconv.Atoi(header); err == nil && seconds >= 0 {
-			wait = time.Duration(seconds) * time.Second
-		}
+	return min(retryDelay(resp, attempt), retryWaitMax)
+}
+
+// 预览遵守上游给出的完整冷却时间，普通请求仍沿用原有的单次等待上限。
+func retryDelay(resp *http.Response, attempt int) time.Duration {
+	header := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if seconds, err := strconv.ParseUint(header, 10, 32); err == nil {
+		return time.Duration(seconds) * time.Second
 	}
-	if wait > retryWaitMax {
-		wait = retryWaitMax
+	if date, err := http.ParseTime(header); err == nil {
+		return max(0, time.Until(date))
 	}
-	return wait
+	return time.Duration(attempt) * time.Second
 }
 
 func sleepCtx(ctx context.Context, wait time.Duration) error {

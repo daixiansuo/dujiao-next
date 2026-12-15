@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/dujiao-next/internal/cache"
 	"time"
+
+	"github.com/dujiao-next/internal/cache"
+	"github.com/dujiao-next/internal/logger"
 
 	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 	siteconnectioncontract "github.com/dujiao-next/internal/modules/siteconnection/contract"
+	siteconnectiondomain "github.com/dujiao-next/internal/modules/siteconnection/domain"
 
 	categoryapp "github.com/dujiao-next/internal/modules/catalog/category/application"
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
@@ -18,31 +21,75 @@ import (
 	"github.com/dujiao-next/internal/upstream"
 )
 
-// upstreamBatchScanMinIDs 按 ID 批量导入时，选中商品达到这个数量才考虑整站扫描。
-// 是否真的扫描还要看上游规模：见 shouldScanUpstreamProducts。
+// 按 ID 批量导入时，仅大批量才探测整站扫描是否更省请求。
 const upstreamBatchScanMinIDs = 50
 
-// shouldScanUpstreamProducts 判断整站扫描是否比逐个 GetProduct 更省请求。
-// 先取第一页拿到 total 和上游实际的 page_size，估算扫描需要的页数：
-// 需要的页数不少于选中数量时就不扫：请求数打平时逐个取下载的数据少得多
-// （大型上游上选 50 个扫全站反而更慢）。
-// 拿不到 total（旧上游）时保持旧行为——选中够多就扫。
-func shouldScanUpstreamProducts(adapter upstream.Adapter, selected, requestedPageSize int) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	result, err := adapter.ListProducts(ctx, upstream.ListProductsOpts{
-		Page:     1,
-		PageSize: requestedPageSize,
-	})
-	if err != nil || result == nil || result.Total <= 0 {
-		return true
+var ErrUpstreamCategoryChanged = errors.New("upstream product category changed")
+
+// 部分旧上游首屏即返回全站商品，并回报大于请求值的固定页大小。
+// 此时没有下一页，步长不参与翻页；总数、页码和 ID 仍交由严格扫描器校验。
+type importListAdapter struct{ upstream.Adapter }
+
+func (a importListAdapter) ListProducts(ctx context.Context, opts upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+	page, err := a.Adapter.ListProducts(ctx, opts)
+	if err == nil && page != nil && opts.Page == 1 && page.PageSize > opts.PageSize && len(page.Items) == page.Total {
+		single := *page
+		single.PageSize = 0
+		return &single, nil
 	}
-	pageSize := result.PageSize
-	if pageSize <= 0 {
-		pageSize = requestedPageSize
+	return page, err
+}
+
+// 正式导入只接受严格扫描结果。按 ID 复核时复用探测页，扫描不划算就改取详情。
+// 整分类传入 selected=0，必须完整扫描并保留该分类的原始范围供校验。
+func scanImportProducts(adapter upstream.Adapter, size, selected int, keep func(upstream.UpstreamProduct) bool) (map[uint]upstream.UpstreamProduct, error) {
+	scan := catalogScan{size: size}
+	products := make(map[uint]upstream.UpstreamProduct)
+	for !scan.complete {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		items, err := scan.next(ctx, importListAdapter{adapter})
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		if scan.invalid {
+			return nil, ErrCatalogIncomplete
+		}
+		if selected > 0 && !scan.complete && scan.page == 1 && (scan.total+scan.size-1)/scan.size >= selected {
+			return nil, nil
+		}
+		for _, p := range items {
+			if keep(p) {
+				products[p.ID] = p
+			}
+		}
 	}
-	pagesNeeded := (result.Total + pageSize - 1) / pageSize
-	return pagesNeeded < selected
+	return products, nil
+}
+
+// 扫描和详情两条路径在写入前统一校验。明确传入分类 0 表示仅允许未分类商品。
+func verifiedBatchProduct(adapter upstream.Adapter, id uint, fresh map[uint]upstream.UpstreamProduct, expected *uint) (*upstream.UpstreamProduct, error) {
+	p, found := fresh[id]
+	product := &p
+	if !found {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var err error
+		product, err = adapter.GetProduct(ctx, id)
+		if errors.Is(err, upstream.ErrUpstreamProductDeleted) || errors.Is(err, upstream.ErrUpstreamProductUnavailable) {
+			return nil, mappingcontract.ErrUpstreamProductNotFound
+		}
+		if err != nil {
+			return nil, fmt.Errorf("fetch upstream product: %w", err)
+		}
+	}
+	if product == nil || id == 0 || product.ID != id || !product.IsActive {
+		return nil, mappingcontract.ErrUpstreamProductNotFound
+	}
+	if expected != nil && product.CategoryID != *expected {
+		return nil, ErrUpstreamCategoryChanged
+	}
+	return product, nil
 }
 
 // acquireBatchImportLock 同一连接同时只允许一个批量导入：大批量导入常超过 HTTP 超时，
@@ -77,7 +124,22 @@ func (s *Service) BatchImportUpstreamProducts(
 	categoryID uint,
 	autoCreateCategory bool,
 	batchID string,
-) ([]BatchUpstreamProductImportOutcome, error) {
+	expectedUpstreamCategoryID ...uint,
+) (outcomes []BatchUpstreamProductImportOutcome, err error) {
+	started := time.Now()
+	strategy := "detail"
+	var existing, created int
+	logger.Infow("upstream_batch_import_started", "connection_id", connectionID, "batch_id", batchID, "selected", len(upstreamProductIDs))
+	defer func() {
+		if err != nil {
+			logger.Warnw("upstream_batch_import_failed", "connection_id", connectionID, "batch_id", batchID,
+				"error_type", fmt.Sprintf("%T", err), "elapsed", time.Since(started))
+			return
+		}
+		logger.Infow("upstream_batch_import_finished", "connection_id", connectionID, "batch_id", batchID,
+			"strategy", strategy, "created", created, "existing", existing,
+			"failed", len(outcomes)-existing-created, "elapsed", time.Since(started))
+	}()
 	if len(upstreamProductIDs) == 0 {
 		return nil, nil
 	}
@@ -119,31 +181,41 @@ func (s *Service) BatchImportUpstreamProducts(
 		catMap = fetched
 	}
 
-	// 一次选中很多商品时，先比较「整站扫描」和「逐个 GetProduct」谁的请求更少：
-	// 扫描需要 ceil(total/page_size) 次，逐个取需要选中数量次。商品多的上游上
-	// 选中 50 个就扫全站反而更慢，所以按第一页的 total/page_size 决定。
-	// 扫描失败或某个 ID 不在结果里时，回退到逐个 GetProduct，行为与之前一致。
-	scanned := map[uint]upstream.UpstreamProduct{}
-	pageSize := s.upstreamScanPageSize()
-	if len(upstreamProductIDs) >= upstreamBatchScanMinIDs && shouldScanUpstreamProducts(adapter, len(upstreamProductIDs), pageSize) {
-		if allProducts, scanErr := listAllUpstreamProducts(context.Background(), adapter, pageSize); scanErr == nil {
-			for _, p := range allProducts {
-				scanned[p.ID] = p
-			}
+	var expected *uint
+	if len(expectedUpstreamCategoryID) > 0 {
+		expected = &expectedUpstreamCategoryID[0]
+	}
+	var scanned map[uint]upstream.UpstreamProduct
+	if len(upstreamProductIDs) >= upstreamBatchScanMinIDs {
+		selected := make(map[uint]bool, len(upstreamProductIDs))
+		for _, id := range upstreamProductIDs {
+			selected[id] = true
+		}
+		var scanErr error
+		scanned, scanErr = scanImportProducts(adapter, importPageSize, len(selected), func(p upstream.UpstreamProduct) bool { return selected[p.ID] })
+		if scanErr != nil {
+			// 固定 ID 的批次可以丢弃不完整列表，逐件获取详情。
+			logger.Warnw("upstream_batch_import_scan_fallback", "connection_id", connectionID, "batch_id", batchID,
+				"elapsed", time.Since(started), "error_type", fmt.Sprintf("%T", scanErr), "incomplete", errors.Is(scanErr, ErrCatalogIncomplete))
+		} else if scanned != nil {
+			strategy = "scan"
 		}
 	}
-
-	outcomes := make([]BatchUpstreamProductImportOutcome, 0, len(upstreamProductIDs))
+	outcomes = make([]BatchUpstreamProductImportOutcome, 0, len(upstreamProductIDs))
 	for _, id := range upstreamProductIDs {
 		var mapping *mappingdomain.Mapping
-		var importErr error
-		if p, ok := scanned[id]; ok {
-			if importErr = s.ensureNoMapping(connectionID, id); importErr == nil {
-				product := p
-				mapping, importErr = s.importUpstreamProductData(connectionID, conn, adapter, &product, categoryID, "", autoCreateCategory, catMap, batchID)
+		importErr := s.ensureNoMapping(connectionID, id)
+		if importErr == nil {
+			var product *upstream.UpstreamProduct
+			product, importErr = verifiedBatchProduct(adapter, id, scanned, expected)
+			if importErr == nil {
+				mapping, importErr = s.importUpstreamProductData(connectionID, conn, adapter, product, categoryID, "", autoCreateCategory, catMap, batchID)
 			}
-		} else {
-			mapping, importErr = s.importUpstreamProduct(connectionID, id, categoryID, "", autoCreateCategory, catMap, batchID)
+		}
+		if importErr == nil {
+			created++
+		} else if errors.Is(importErr, mappingcontract.ErrMappingAlreadyExists) {
+			existing++
 		}
 		outcomes = append(outcomes, BatchUpstreamProductImportOutcome{
 			UpstreamProductID: id,
@@ -156,17 +228,92 @@ func (s *Service) BatchImportUpstreamProducts(
 
 // BatchImportByCategoryResult 按分类批量导入结果
 type BatchImportByCategoryResult struct {
-	ImportBatchID string `json:"import_batch_id"`
-	CreatedCount  int    `json:"created_count"`
-	ExistingCount int    `json:"existing_count"`
-	Total         int    `json:"total"`
-	SuccessCount  int    `json:"success_count"`
-	CategoryID    uint   `json:"category_id"`
-	CategoryName  string `json:"category_name,omitempty"`
-	Errors        []struct {
-		UpstreamProductID uint   `json:"upstream_product_id"`
-		Error             string `json:"error"`
-	} `json:"errors,omitempty"`
+	MappedIDs     []uint                `json:"mapped_ids"`
+	ImportBatchID string                `json:"import_batch_id"`
+	CreatedCount  int                   `json:"created_count"`
+	ExistingCount int                   `json:"existing_count"`
+	Total         int                   `json:"total"`
+	SuccessCount  int                   `json:"success_count"`
+	CategoryID    uint                  `json:"category_id"`
+	CategoryName  string                `json:"category_name,omitempty"`
+	Errors        []CategoryImportError `json:"errors,omitempty"`
+}
+
+type CategoryImportError struct {
+	UpstreamProductID uint   `json:"upstream_product_id"`
+	Error             string `json:"error"`
+	Cause             error  `json:"-"`
+}
+
+type categoryReview struct {
+	existing map[uint]bool
+	fresh    map[uint]upstream.UpstreamProduct
+}
+
+// 保留完整版本的原始 ID 和顺序。只用未映射数评估请求成本，不能缩小整站复核的校验范围。
+func (s *Service) categoryTargets(conn *siteconnectiondomain.Connection, adapter upstream.Adapter, category uint, version string) ([]uint, *categoryReview, error) {
+	size := importPageSize
+	var targets []uint
+	review := &categoryReview{}
+	if version != "" {
+		e := s.catalogs.entry(conn)
+		e.mu.Lock()
+		if e.version != version || !e.scan.complete || e.scan.changed || e.scan.invalid {
+			e.mu.Unlock()
+			return nil, nil, ErrCatalogIncomplete
+		}
+		size = e.scan.size
+		pages := e.scan.page
+		for _, p := range e.items {
+			if p.CategoryID == category {
+				targets = append(targets, p.ID)
+			}
+		}
+		e.mu.Unlock()
+		if len(targets) == 0 {
+			return targets, review, nil
+		}
+		mapped, err := s.GetMappedUpstreamIDs(conn.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		review.existing = make(map[uint]bool, len(mapped))
+		for _, id := range mapped {
+			review.existing[id] = true
+		}
+		pending := 0
+		for _, id := range targets {
+			if !review.existing[id] {
+				pending++
+			}
+		}
+		if pending <= pages {
+			return targets, review, nil
+		}
+	}
+	// 未传版本的旧客户端仍须完成严格扫描，不能依据预览残页写入。
+	fresh, err := scanImportProducts(adapter, size, 0, func(p upstream.UpstreamProduct) bool {
+		if p.CategoryID != category {
+			return false
+		}
+		if version == "" {
+			targets = append(targets, p.ID)
+		}
+		return true
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(targets) != len(fresh) {
+		return nil, nil, ErrCatalogIncomplete
+	}
+	for _, id := range targets {
+		if _, ok := fresh[id]; !ok {
+			return nil, nil, ErrCatalogIncomplete
+		}
+	}
+	review.fresh = fresh
+	return targets, review, nil
 }
 
 // BatchImportByCategory 按上游分类批量导入商品
@@ -176,7 +323,20 @@ func (s *Service) BatchImportByCategory(
 	autoCreateCategory bool,
 	localCategoryID uint,
 	batchID string,
-) (*BatchImportByCategoryResult, error) {
+	catalogVersion ...string,
+) (result *BatchImportByCategoryResult, err error) {
+	started := time.Now()
+	logger.Infow("upstream_category_import_started", "connection_id", connectionID, "batch_id", batchID, "category_id", upstreamCategoryID)
+	defer func() {
+		if err != nil || result == nil {
+			logger.Warnw("upstream_category_import_failed", "connection_id", connectionID, "batch_id", batchID,
+				"error_type", fmt.Sprintf("%T", err), "incomplete", errors.Is(err, ErrCatalogIncomplete), "elapsed", time.Since(started))
+			return
+		}
+		logger.Infow("upstream_category_import_finished", "connection_id", connectionID, "batch_id", batchID,
+			"total", result.Total, "created", result.CreatedCount, "existing", result.ExistingCount,
+			"failed", len(result.Errors), "elapsed", time.Since(started))
+	}()
 	release, err := acquireBatchImportLock(connectionID)
 	if err != nil {
 		return nil, err
@@ -203,21 +363,30 @@ func (s *Service) BatchImportByCategory(
 		return nil, mappingcontract.ErrUpstreamProductNoCategory
 	}
 
-	// 分页拉取上游所有商品，筛选属于目标分类的
-	allProducts, err := listAllUpstreamProducts(context.Background(), adapter, s.upstreamScanPageSize())
+	var version string
+	if len(catalogVersion) > 0 {
+		version = catalogVersion[0]
+	}
+	targets, review, err := s.categoryTargets(conn, adapter, upstreamCategoryID, version)
 	if err != nil {
 		return nil, err
 	}
-	var targetProducts []upstream.UpstreamProduct
-	for _, p := range allProducts {
-		if p.CategoryID == upstreamCategoryID {
-			targetProducts = append(targetProducts, p)
+	result = &BatchImportByCategoryResult{ImportBatchID: batchID, Total: len(targets), CategoryID: localCategoryID}
+	for _, id := range targets {
+		if review.existing[id] {
+			result.ExistingCount++
 		}
 	}
-
-	if len(targetProducts) == 0 {
-		return &BatchImportByCategoryResult{ImportBatchID: batchID, Total: 0, SuccessCount: 0}, nil
+	result.SuccessCount = result.ExistingCount
+	if result.Total == result.ExistingCount {
+		result.MappedIDs = targets
+		return result, nil
 	}
+	strategy := "detail"
+	if review.fresh != nil {
+		strategy = "scan"
+	}
+	logger.Infow("upstream_category_import_review", "connection_id", connectionID, "batch_id", batchID, "strategy", strategy, "pending", result.Total-result.ExistingCount, "elapsed", time.Since(started))
 
 	// 确定本地分类 ID
 	categoryID := localCategoryID
@@ -250,37 +419,32 @@ func (s *Service) BatchImportByCategory(
 		}
 	}
 
-	// 逐个导入。这里的商品来自上面的一次全量扫描，已经带齐 SKU/内容/图片，
-	// 直接复用，避免每个商品再发一次 GetProduct 触发上游限流。
-	result := &BatchImportByCategoryResult{
-		ImportBatchID: batchID,
-		Total:         len(targetProducts),
-		CategoryID:    categoryID,
-		CategoryName:  categoryName,
-	}
-	for i := range targetProducts {
-		p := &targetProducts[i]
-		importErr := s.ensureNoMapping(connectionID, p.ID)
-		if importErr == nil {
-			_, importErr = s.importUpstreamProductData(connectionID, conn, adapter, p, categoryID, "", autoCreateCategory, catMap, batchID)
+	result.CategoryID, result.CategoryName = categoryID, categoryName
+	for _, id := range targets {
+		if review.existing[id] {
+			result.MappedIDs = append(result.MappedIDs, id)
+			continue
 		}
+		// 预筛选之后可能发生并发映射，待写入项仍需逐条检查。
+		importErr := s.ensureNoMapping(connectionID, id)
 		if importErr == nil {
+			var product *upstream.UpstreamProduct
+			product, importErr = verifiedBatchProduct(adapter, id, review.fresh, &upstreamCategoryID)
+			if importErr == nil {
+				_, importErr = s.importUpstreamProductData(connectionID, conn, adapter, product, categoryID, "", autoCreateCategory, catMap, batchID)
+			}
+		}
+		switch {
+		case importErr == nil:
 			result.CreatedCount++
-			result.SuccessCount++
-			continue
-		}
-		if errors.Is(importErr, mappingcontract.ErrMappingAlreadyExists) {
+		case errors.Is(importErr, mappingcontract.ErrMappingAlreadyExists):
 			result.ExistingCount++
-			result.SuccessCount++ // 已映射的算成功
+		default:
+			result.Errors = append(result.Errors, CategoryImportError{UpstreamProductID: id, Error: importErr.Error(), Cause: importErr})
 			continue
 		}
-		result.Errors = append(result.Errors, struct {
-			UpstreamProductID uint   `json:"upstream_product_id"`
-			Error             string `json:"error"`
-		}{
-			UpstreamProductID: p.ID,
-			Error:             importErr.Error(),
-		})
+		result.SuccessCount++
+		result.MappedIDs = append(result.MappedIDs, id)
 	}
 
 	return result, nil

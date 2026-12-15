@@ -30,6 +30,7 @@ type Options struct {
 
 // Service 承载本地商品与上游站点之间的映射用例。
 type Service struct {
+	catalogs        catalogCache
 	mappings        mappingcontract.MappingRepository
 	skuMappings     mappingcontract.SKUMappingRepository
 	products        mappingcontract.ProductRepository

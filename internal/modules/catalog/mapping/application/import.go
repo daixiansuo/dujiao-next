@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
@@ -694,7 +695,7 @@ func (s *Service) ListUpstreamProducts(connectionID uint, page, pageSize int) (*
 
 // ListUpstreamCategories 通过连接代理拉取上游分类列表
 // 返回 (categories, supported, error)，supported 为 false 表示上游不支持分类 API
-func (s *Service) ListUpstreamCategories(connectionID uint) ([]upstream.UpstreamCategory, bool, error) {
+func (s *Service) ListUpstreamCategories(ctx context.Context, connectionID uint) ([]upstream.UpstreamCategory, bool, error) {
 	conn, err := s.connections.GetByID(connectionID)
 	if err != nil {
 		return nil, false, err
@@ -708,7 +709,7 @@ func (s *Service) ListUpstreamCategories(connectionID uint) ([]upstream.Upstream
 		return nil, false, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	result, err := adapter.ListCategories(ctx)
@@ -719,39 +720,286 @@ func (s *Service) ListUpstreamCategories(connectionID uint) ([]upstream.Upstream
 	return result.Categories, result.Supported, nil
 }
 
-// ListUpstreamCategoryCounts 拉取上游全部商品并按分类统计数量。
-// 管理端只加载首页商品用于预览，不代表分类下商品的真实数量，所以这里遍历全部分页。
-// ctx 取自请求：管理端关闭弹窗或切换连接后，剩余分页不再继续拉取。
-func (s *Service) ListUpstreamCategoryCounts(ctx context.Context, connectionID uint) (map[uint]int, int, error) {
-	conn, err := s.connections.GetByID(connectionID)
+// 手动导入独立于定时库存同步，同一轮只允许在第一页适配上游分页上限。
+const importPageSize = 50
+const catalogTTL = 5 * time.Minute
+
+var ErrCatalogIncomplete = errors.New("upstream catalog incomplete or expired")
+
+// 目录只保存预览字段，不缓存正文、图片和导入所需的完整商品。
+type CatalogItem struct {
+	ID          uint                   `json:"id"`
+	CategoryID  uint                   `json:"category_id"`
+	Title       jsonmap.JSON           `json:"title"`
+	PriceAmount string                 `json:"price_amount"`
+	Currency    string                 `json:"currency"`
+	IsActive    bool                   `json:"is_active"`
+	SKUs        []upstream.UpstreamSKU `json:"skus"`
+}
+
+type CatalogPage struct {
+	Page        int           `json:"page"`
+	Changed     bool          `json:"changed,omitempty"`
+	Reason      string        `json:"reason,omitempty"`
+	Version     string        `json:"version"`
+	Items       []CatalogItem `json:"items"`
+	Total       int           `json:"total"`
+	Complete    bool          `json:"complete"`
+	Incomplete  bool          `json:"incomplete"`
+	RetryAfter  int           `json:"retry_after,omitempty"`
+	RetryReason string        `json:"retry_reason,omitempty"`
+	MappedIDs   []uint        `json:"mapped_ids,omitempty"`
+}
+
+type catalogCache struct {
+	mu      sync.Mutex
+	entries map[uint]*catalogEntry
+}
+type catalogEntry struct {
+	mu      sync.Mutex
+	updated time.Time
+	expires time.Time // 仅由缓存锁保护
+	version string
+	items   []CatalogItem
+	scan    catalogScan
+}
+
+type catalogScan struct {
+	page, size, total int
+	seen              map[uint]bool
+	complete, invalid bool
+	// 只有浏览允许漂移后继续。正式扫描和计数不可消费变动的目录。
+	preview, changed     bool
+	reason               string
+	returned, duplicates int
+}
+
+// 同一连接只推进一次相同游标。不同连接不共用网络锁，配置更新后废弃旧版本。
+func (c *catalogCache) entry(conn *siteconnectiondomain.Connection) *catalogEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.entries == nil {
+		c.entries = make(map[uint]*catalogEntry)
+	}
+	for id, e := range c.entries {
+		if now.After(e.expires) {
+			delete(c.entries, id)
+		}
+	}
+	e := c.entries[conn.ID]
+	if e == nil || !conn.UpdatedAt.Equal(e.updated) {
+		e = &catalogEntry{updated: conn.UpdatedAt, expires: now.Add(catalogTTL)}
+		c.entries[conn.ID] = e
+	}
+	return e
+}
+
+func (s *catalogScan) stop(reason string) {
+	s.invalid, s.reason = true, reason
+}
+
+// 页码与去重后的商品数量分别推进。总数相等也不能将曾经漂移过的目录认定为完整。
+func (s *catalogScan) next(ctx context.Context, adapter upstream.Adapter) ([]upstream.UpstreamProduct, error) {
+	s.returned, s.duplicates = 0, 0
+	var r *upstream.ProductListResult
+	for {
+		var err error
+		r, err = adapter.ListProducts(ctx, upstream.ListProductsOpts{Page: s.page + 1, PageSize: s.size})
+		if err == nil {
+			break
+		}
+		if upstream.IsPageSizeRejected(err) {
+			if s.page == 0 && s.size > 1 {
+				s.size = max(1, s.size/2)
+				continue
+			}
+			s.stop("page_size_changed")
+			return nil, nil
+		}
+		if errors.Is(err, upstream.ErrUpstreamInvalidResponse) {
+			s.stop("invalid_response")
+			return nil, nil
+		}
+		return nil, err
+	}
+	if r == nil || r.Total < 0 || r.PageSize < 0 {
+		s.stop("invalid_response")
+		return nil, nil
+	}
+	s.returned = len(r.Items)
+	if r.Page > 0 && r.Page != s.page+1 {
+		s.stop("invalid_page")
+		return nil, nil
+	}
+	if s.page == 0 {
+		s.seen = make(map[uint]bool)
+		if r.PageSize > 0 && r.PageSize < s.size {
+			s.size = r.PageSize
+		}
+	} else if r.Total != s.total {
+		s.changed, s.reason = true, "total_changed"
+	}
+	if r.PageSize > 0 && r.PageSize != s.size {
+		s.stop("page_size_changed")
+		return nil, nil
+	}
+	s.total = r.Total
+	s.page++
+	items := make([]upstream.UpstreamProduct, 0, len(r.Items))
+	for _, p := range r.Items {
+		if p.ID == 0 {
+			s.stop("invalid_response")
+			return items, nil
+		}
+		if s.seen[p.ID] {
+			s.duplicates++
+			if !s.changed {
+				s.changed, s.reason = true, "duplicate"
+			}
+			continue
+		}
+		s.seen[p.ID] = true
+		items = append(items, p)
+	}
+	switch {
+	case !s.changed && len(s.seen) == s.total:
+		s.complete = true
+	case len(r.Items) == 0:
+		s.stop("empty_page")
+	case len(items) == 0:
+		s.stop("repeated_page")
+	case s.page >= maxUpstreamProductPages:
+		s.stop("max_pages")
+	case !s.changed && len(s.seen) > s.total:
+		s.stop("invalid_response")
+	case s.changed:
+		// 上游未回传步长时不可假设实际分页大小；继续到无新增页，始终受最大页数保护。
+		if !s.preview || (r.PageSize > 0 && s.page*r.PageSize >= s.total) {
+			s.stop(s.reason)
+		}
+	}
+	return items, nil
+}
+
+// ListCatalog 只取下一页或返回其他浏览者已加载的增量。浏览端关闭后不会继续扫描。
+func (s *Service) ListCatalog(ctx context.Context, id uint, version string, offset int, refresh bool) (*CatalogPage, error) {
+	conn, err := s.connections.GetByID(id)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if conn == nil {
-		return nil, 0, siteconnectioncontract.ErrNotFound
+		return nil, siteconnectioncontract.ErrNotFound
 	}
+	e := s.catalogs.entry(conn)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if offset < 0 || offset > len(e.items) || (version != "" && version != e.version) || (offset > 0 && (version == "" || refresh)) {
+		return &CatalogPage{Incomplete: true, Reason: "expired"}, nil
+	}
+	if e.version == "" || refresh {
+		size := importPageSize
+		if e.scan.size > 0 {
+			size = min(size, e.scan.size)
+		}
+		e.version = uuid.NewString()
+		e.scan = catalogScan{size: size, preview: true}
+		e.items = nil
+		logger.Infow("upstream_catalog_started", "connection_id", id, "version", e.version, "page_size", size)
+	}
+	retry := 0
+	var retryReason string
+	if offset == len(e.items) && !e.scan.complete && !e.scan.invalid {
+		adapter, err := s.connections.GetAdapter(conn)
+		if err != nil {
+			return nil, err
+		}
+		pageCtx, cancel := context.WithTimeout(upstream.WithCatalogPreview(ctx), 25*time.Second)
+		defer cancel()
+		start := time.Now()
+		requested, previous, pageNumber := e.scan.size, e.scan.total, e.scan.page+1
+		items, err := e.scan.next(pageCtx, adapter)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var cooldown *upstream.PreviewCooldown
+			failure := upstream.PreviewFailure(err)
+			if errors.As(err, &cooldown) {
+				retry, retryReason = max(1, int((cooldown.Wait+time.Second-1)/time.Second)), "rate_limit"
+			} else {
+				switch failure {
+				case "timeout", "gateway":
+					retry, retryReason = 2, failure
+				case "auth":
+					e.scan.stop(failure)
+				default:
+					logger.Warnw("upstream_catalog_interrupted", "connection_id", id, "version", e.version, "page", pageNumber, "loaded", len(e.items), "elapsed_ms", time.Since(start).Milliseconds(), "reason", failure, "error_type", fmt.Sprintf("%T", err))
+					return nil, err
+				}
+			}
+		}
+		for _, p := range items {
+			e.items = append(e.items, CatalogItem{p.ID, p.CategoryID, p.Title, p.PriceAmount, p.Currency, p.IsActive, p.SKUs})
+		}
+		// 只在推进成功时延长过期时间，反复命中不能让旧价格永久驻留。
+		if len(items) > 0 || e.scan.complete {
+			s.catalogs.mu.Lock()
+			e.expires = time.Now().Add(catalogTTL)
+			s.catalogs.mu.Unlock()
+		}
+		if e.scan.invalid || (previous != e.scan.total && pageNumber > 1) || e.scan.duplicates > 0 || requested != e.scan.size || time.Since(start) >= 5*time.Second || retry > 0 {
+			logger.Infow("upstream_catalog_page", "connection_id", id, "version", e.version, "page", pageNumber,
+				"requested_page_size", requested, "effective_page_size", e.scan.size, "previous_total", previous, "current_total", e.scan.total,
+				"returned_count", e.scan.returned, "new_count", len(items), "duplicate_count", e.scan.duplicates, "loaded", len(e.items),
+				"reason", e.scan.reason, "retry_reason", retryReason, "retry_after", retry, "elapsed_ms", time.Since(start).Milliseconds())
+		}
+		if e.scan.invalid || e.scan.complete {
+			logger.Infow("upstream_catalog_stopped", "connection_id", id, "version", e.version, "loaded", len(e.items), "total", e.scan.total, "complete", e.scan.complete, "pages", e.scan.page, "reason", e.scan.reason)
+		}
+	}
+	return &CatalogPage{Version: e.version, Items: e.items[offset:], Total: e.scan.total, Page: e.scan.page,
+		Complete: e.scan.complete, Incomplete: e.scan.invalid, Changed: e.scan.changed, Reason: e.scan.reason, RetryAfter: retry, RetryReason: retryReason}, nil
+}
 
-	adapter, err := s.connections.GetAdapter(conn)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	products, err := listAllUpstreamProducts(ctx, adapter, s.upstreamScanPageSize())
-	if err != nil {
-		return nil, 0, err
-	}
+// ListUpstreamCategoryCounts 兼容旧管理端，使用预览目录并且只返回完整统计。
+func (s *Service) ListUpstreamCategoryCounts(ctx context.Context, connectionID uint) (map[uint]int, int, error) {
 	counts := make(map[uint]int)
-	for _, p := range products {
-		counts[p.CategoryID]++
+	var version string
+	offset := 0
+	for {
+		page, err := s.ListCatalog(ctx, connectionID, version, offset, false)
+		if err != nil {
+			return nil, 0, err
+		}
+		if page.Incomplete || page.Changed {
+			return nil, 0, ErrCatalogIncomplete
+		}
+		if page.RetryReason == "timeout" {
+			return nil, 0, context.DeadlineExceeded
+		}
+		if page.RetryAfter > 0 {
+			return nil, 0, &upstream.PreviewCooldown{Wait: time.Duration(page.RetryAfter) * time.Second}
+		}
+		version = page.Version
+		for _, p := range page.Items {
+			counts[p.CategoryID]++
+		}
+		offset += len(page.Items)
+		if page.Complete {
+			return counts, offset, nil
+		}
 	}
-	return counts, len(products), nil
 }
 
 // maxUpstreamProductPages 全量翻页的页数上限。
 // 上游若忽略 page 参数且 total 异常，翻页条件永远不满足，靠它兜底防止死循环。
 const maxUpstreamProductPages = 1000
 
-// upstreamScanPageSize 让分类统计、批量导入和分类回填复用同步分页设置。
+// upstreamScanPageSize 仅用于分类回填，继续遵循同步设置。
 // 部分旧上游会直接拒绝超过自身上限的请求，不能再固定请求 200 后等待上游裁剪。
 func (s *Service) upstreamScanPageSize() int {
 	defaults := settingsintegration.DefaultUpstreamSyncConfig()
@@ -786,7 +1034,7 @@ func listAllUpstreamProducts(ctx context.Context, adapter upstream.Adapter, page
 		}
 		if len(result.Items) == 0 {
 			// 翻页期间上游可能刚好新增/下架商品，导致 total 与实际可翻到的数量不一致，
-			// 末尾出现空页。三个调用方（按分类导入、分类统计、补分类 ID）少拿个别商品
+			// 末尾出现空页。按 ID 批量查询和分类回填少拿个别商品
 			// 都没有害处，直接返回已拿到的商品，避免整次导入因个别商品变动而失败。
 			return products, nil
 		}
