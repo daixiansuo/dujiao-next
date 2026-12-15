@@ -13,9 +13,13 @@ import (
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 
 	catalogproductbootstrap "github.com/dujiao-next/internal/bootstrap/catalogproduct"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
+	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
 
@@ -187,6 +191,112 @@ func TestProductServiceDeleteCascade(t *testing.T) {
 	var deletedProduct productdomain.Product
 	if err := db.Where("id = ? AND deleted_at IS NOT NULL", product.ID).First(&deletedProduct).Error; err != nil {
 		t.Fatalf("expected soft-deleted product row to remain persisted: %v", err)
+	}
+}
+
+func TestProductDeleteOrderProtection(t *testing.T) {
+	for _, tc := range []struct {
+		status  string
+		wantErr error
+	}{
+		{constants.OrderStatusDelivered, nil},
+		{constants.OrderStatusCompleted, nil},
+		{constants.OrderStatusRefunded, nil},
+		{constants.OrderStatusCanceled, nil},
+		{constants.OrderStatusPendingPayment, productcontract.ErrProductHasOrderRecord},
+		{constants.OrderStatusPaid, productcontract.ErrProductHasOrderRecord},
+		{constants.OrderStatusFulfilling, productcontract.ErrProductHasOrderRecord},
+		{constants.OrderStatusPartiallyDelivered, productcontract.ErrProductHasOrderRecord},
+		{constants.OrderStatusPartiallyRefunded, productcontract.ErrProductHasOrderRecord},
+		{"unknown", productcontract.ErrProductHasOrderRecord},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			svc, db := newProductServiceForTest(t)
+			product := productdomain.Product{Slug: "inactive", TitleJSON: jsonmap.JSON{"zh-CN": "已下架"}, FulfillmentType: constants.FulfillmentTypeUpstream, IsMapped: true}
+			if err := db.Create(&product).Error; err != nil {
+				t.Fatal(err)
+			}
+			orders := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+			// 同一商品已有历史订单时，任何一条未完结明细都应继续拦截删除。
+			for i, status := range []string{constants.OrderStatusCompleted, tc.status} {
+				order := orderdomain.Order{OrderNo: "test-" + strconv.Itoa(i), Status: status}
+				if err := orders.Create(&order, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("delete error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestProductDeleteCanceledOrderWithLatePayment(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	product := productdomain.Product{Slug: "late-payment", TitleJSON: jsonmap.JSON{"zh-CN": "已下架"}}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatal(err)
+	}
+	orders := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	parent := orderdomain.Order{OrderNo: "parent", Status: constants.OrderStatusCanceled}
+	if err := orders.Create(&parent, nil); err != nil {
+		t.Fatal(err)
+	}
+	child := orderdomain.Order{OrderNo: "child", ParentID: &parent.ID, Status: constants.OrderStatusCanceled}
+	if err := orders.Create(&child, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&paymentdomain.Payment{OrderID: parent.ID, Status: constants.PaymentStatusSuccess, ExceptionCode: constants.PaymentExceptionClosedOrderSucceeded}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); !errors.Is(err, productcontract.ErrProductHasOrderRecord) {
+		t.Fatalf("expected late payment to block deletion, got %v", err)
+	}
+}
+
+func TestProductDeletePreservesOrderAndDelivery(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	if err := db.AutoMigrate(&fulfillmentdomain.Fulfillment{}); err != nil {
+		t.Fatal(err)
+	}
+	product := productdomain.Product{Slug: "delivered", TitleJSON: jsonmap.JSON{"zh-CN": "商品快照"}, FulfillmentType: constants.FulfillmentTypeUpstream, IsMapped: true}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatal(err)
+	}
+	orders := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	parent := orderdomain.Order{OrderNo: "parent", UserID: 9, Status: constants.OrderStatusPartiallyDelivered}
+	if err := orders.Create(&parent, nil); err != nil {
+		t.Fatal(err)
+	}
+	child := orderdomain.Order{OrderNo: "child", ParentID: &parent.ID, Status: constants.OrderStatusDelivered}
+	if err := orders.Create(&child, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&fulfillmentdomain.Fulfillment{OrderID: child.ID, Status: constants.FulfillmentStatusDelivered, Payload: "test-payload"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := orders.GetByIDAndUser(parent.ID, parent.UserID)
+	if err != nil || got == nil || len(got.Children) != 1 {
+		t.Fatalf("reload order after delete: %v", err)
+	}
+	item := got.Children[0]
+	if len(item.Items) != 1 || item.Items[0].TitleJSON["zh-CN"] != "商品快照" || item.Fulfillment == nil || item.Fulfillment.Payload != "test-payload" {
+		t.Fatal("historical order snapshot or delivery lost")
+	}
+}
+
+func TestProductDeleteBlocksReservedCards(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	product := productdomain.Product{Slug: "reserved", TitleJSON: jsonmap.JSON{"zh-CN": "预占中"}}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatal(err)
+	}
+	insertCardSecrets(t, db, product.ID, 0, cardsecretdomain.StatusReserved, 1)
+	if err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10)); !errors.Is(err, productcontract.ErrProductHasStock) {
+		t.Fatalf("expected reserved stock to block deletion, got %v", err)
 	}
 }
 

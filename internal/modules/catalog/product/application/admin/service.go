@@ -20,9 +20,9 @@ type CardSecretStockRepository interface {
 	CountReserved(productID, skuID uint) (int64, error)
 }
 
-// OrderHistoryRepository 提供删除商品前的成交记录检查。
+// OrderHistoryRepository 检查商品是否仍有关联订单需要履约。
 type OrderHistoryRepository interface {
-	CountOrderItemsByProduct(productID uint) (int64, error)
+	HasBlockingOrdersForProduct(productID uint) (bool, error)
 }
 
 type ProductDeleteRepository interface {

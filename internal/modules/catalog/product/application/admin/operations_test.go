@@ -176,11 +176,11 @@ func (repository stockRepositoryStub) CountReserved(uint, uint) (int64, error) {
 }
 
 type orderRepositoryStub struct {
-	count int64
+	blocked bool
 }
 
-func (repository orderRepositoryStub) CountOrderItemsByProduct(uint) (int64, error) {
-	return repository.count, nil
+func (repository orderRepositoryStub) HasBlockingOrdersForProduct(uint) (bool, error) {
+	return repository.blocked, nil
 }
 
 type unitOfWorkStub struct {

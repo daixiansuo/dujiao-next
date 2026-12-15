@@ -56,7 +56,7 @@ type MappingStore interface {
 }
 
 type OrderReader interface {
-	CountOrderItemsByProduct(productID uint) (int64, error)
+	HasBlockingOrdersForProduct(productID uint) (bool, error)
 }
 
 // Dependencies 是 Product 三组应用用例的装配依赖。

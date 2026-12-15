@@ -14,6 +14,7 @@ import (
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
 
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	memberleveldomain "github.com/dujiao-next/internal/modules/memberlevel/domain"
@@ -93,18 +94,11 @@ func (unit *productAdminUoW) WithinTransaction(fn func(productadmin.DeleteReposi
 			CardSecretBatches: unit.cardSecretBatches.BindTx(tx),
 			SKUs:              unit.productSKUs.BindTx(tx),
 			MemberLevelPrices: memberlevelgormstore.NewPriceStore(tx),
+			UserPrices:        memberlevelgormstore.NewUserPriceStore(tx),
 			Carts:             unit.carts.WithTx(tx),
 			ProductMappings:   unit.productMappings.WithTx(tx),
 		})
 	})
-}
-
-type orderHistoryStore struct{ db *gorm.DB }
-
-func (s *orderHistoryStore) CountOrderItemsByProduct(productID uint) (int64, error) {
-	var count int64
-	err := s.db.Model(&orderdomain.OrderItem{}).Where("product_id = ?", productID).Count(&count).Error
-	return count, err
 }
 
 type paymentChannelStore struct{ db *gorm.DB }
@@ -134,11 +128,13 @@ func setupAdminProductHandlerTest(t *testing.T) (*producthttp.AdminProductHandle
 		&cardsecretdomain.Secret{},
 		&cardsecretdomain.Batch{},
 		&memberleveldomain.MemberLevelPrice{},
+		&memberleveldomain.UserProductPrice{},
 		&cartdomain.Item{},
 		&mappingdomain.Mapping{},
 		&mappingdomain.SKUMapping{},
 		&orderdomain.Order{},
 		&orderdomain.OrderItem{},
+		&paymentdomain.Payment{},
 		&paymentdomain.PaymentChannel{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
@@ -164,7 +160,7 @@ func setupAdminProductHandlerTest(t *testing.T) (*producthttp.AdminProductHandle
 			Products:    productStore,
 			Categories:  categoryStore,
 			CardSecrets: cardSecretStore,
-			Orders:      &orderHistoryStore{db: db},
+			Orders:      ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes"),
 			Transactions: &productAdminUoW{
 				products:          productStore,
 				productSKUs:       skuStore,
@@ -190,6 +186,42 @@ func setupAdminProductHandlerTest(t *testing.T) (*producthttp.AdminProductHandle
 
 	h := producthttp.NewAdminProductHandler(facade, facade, facade, nil, mappingStore, skuMappingStore)
 	return h, db
+}
+
+func TestBatchDeleteProductsOnlyRemovesFinishedProducts(t *testing.T) {
+	h, db := setupAdminProductHandlerTest(t)
+	orders := ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	var ids []uint
+	for _, status := range []string{constants.OrderStatusCompleted, constants.OrderStatusFulfilling} {
+		product := productdomain.Product{Slug: status, TitleJSON: jsonmap.JSON{"zh-CN": status}, FulfillmentType: constants.FulfillmentTypeUpstream}
+		if err := db.Create(&product).Error; err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, product.ID)
+		order := orderdomain.Order{OrderNo: status, Status: status}
+		if err := orders.Create(&order, []orderdomain.OrderItem{{ProductID: product.ID, TitleJSON: product.TitleJSON}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := fmt.Sprintf(`{"ids":[%d,%d]}`, ids[0], ids[1])
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/products/batch-delete", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.BatchDeleteProducts(c)
+	var resp struct {
+		Data struct {
+			SuccessCount int    `json:"success_count"`
+			FailedIDs    []uint `json:"failed_ids"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Data.SuccessCount != 1 || !reflect.DeepEqual(resp.Data.FailedIDs, ids[1:]) {
+		t.Fatalf("unexpected batch result: %s", w.Body.String())
+	}
+	var remaining []uint
+	if err := db.Model(&productdomain.Product{}).Where("deleted_at IS NULL").Pluck("id", &remaining).Error; err != nil || !reflect.DeepEqual(remaining, ids[1:]) {
+		t.Fatalf("remaining products = %v, err = %v", remaining, err)
+	}
 }
 
 func TestBatchUpdateProductStatusReturnsFailureReasons(t *testing.T) {
