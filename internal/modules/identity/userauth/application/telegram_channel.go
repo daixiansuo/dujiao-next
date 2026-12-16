@@ -30,6 +30,23 @@ type BindTelegramChannelByEmailCodeInput struct {
 	Code     string
 }
 
+// LookupTelegramSupportUser 只读查询当前绑定，保留禁用状态供客服识别。
+// 不走登录解析流程，避免空资料覆盖用户名、头像或刷新认证时间。
+func (s *Service) LookupTelegramSupportUser(channelUserID string) (*userdomain.User, error) {
+	if s.userOAuthIdentityRepo == nil || s.userRepo == nil {
+		return nil, telegramauthapp.ErrTelegramAuthConfigInvalid
+	}
+	identity, err := s.userOAuthIdentityRepo.GetByProviderUserID(constants.UserOAuthProviderTelegram, channelUserID)
+	if err != nil || identity == nil {
+		return nil, err
+	}
+	user, err := s.userRepo.GetByID(identity.UserID)
+	if err == nil && user == nil {
+		return nil, ErrNotFound
+	}
+	return user, err
+}
+
 // ResolveTelegramChannelIdentity 解析 Telegram 渠道身份
 func (s *Service) ResolveTelegramChannelIdentity(input TelegramChannelIdentityInput) (*userdomain.User, *externalidentitydomain.Identity, error) {
 	verified, err := normalizeTelegramChannelIdentityInput(input)

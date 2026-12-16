@@ -1,7 +1,10 @@
 package channelhttp
 
 import (
+	"strconv"
 	"strings"
+
+	"github.com/dujiao-next/internal/telegramidentity"
 
 	externalidentitydomain "github.com/dujiao-next/internal/modules/identity/externalidentity/domain"
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
@@ -32,6 +35,51 @@ type telegramBindRequest struct {
 	BindMode       string `json:"bind_mode"`
 	Email          string `json:"email"`
 	Code           string `json:"code"`
+}
+
+// LookupTelegramSupportUser 仅接受规范的 Telegram 数字 ID，避免按可变用户名匹配。
+func (h *Handler) LookupTelegramSupportUser(c *gin.Context) {
+	var req struct {
+		ChannelUserID string `json:"channel_user_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondChannelBindError(c, err)
+		return
+	}
+	id, err := strconv.ParseInt(req.ChannelUserID, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != req.ChannelUserID {
+		respondChannelError(c, 400, 400, "validation_error", "error.bad_request", nil)
+		return
+	}
+	user, err := h.UserAuthService.LookupTelegramSupportUser(req.ChannelUserID)
+	if err != nil {
+		respondChannelIdentityServiceError(c, err)
+		return
+	}
+	if user == nil {
+		respondChannelSuccess(c, gin.H{"bound": false})
+		return
+	}
+	// 仅允许客服所需字段，避免复用登录响应暴露完整邮箱和认证信息。
+	name := strings.TrimSpace(user.DisplayName)
+	if strings.Contains(name, "@") {
+		name = ""
+	}
+	respondChannelSuccess(c, gin.H{"bound": true, "user_id": user.ID, "display_name": name,
+		"status": user.Status, "masked_email": supportMaskedEmail(user.Email)})
+}
+
+func supportMaskedEmail(email string) string {
+	email = strings.TrimSpace(email)
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") || telegramidentity.IsPlaceholderEmail(email) {
+		return ""
+	}
+	prefix := []rune(local)
+	if len(prefix) <= 1 {
+		return "***@" + domain
+	}
+	return string(prefix[0]) + "***@" + domain
 }
 
 // ResolveTelegramIdentity POST /api/v1/channel/identities/telegram/resolve

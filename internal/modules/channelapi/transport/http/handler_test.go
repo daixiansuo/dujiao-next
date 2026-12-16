@@ -3,7 +3,9 @@ package channelhttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -760,6 +762,59 @@ func TestChannelHistoricalPaymentDetailsRemainQueryableWithoutLinks(t *testing.T
 			}
 			if payment.PayURL != "https://pay.example/old" || payment.ProviderPayload == nil {
 				t.Fatal("read mutated payment state")
+			}
+		})
+	}
+}
+
+type supportLookupStub struct{ IdentityService }
+
+func (supportLookupStub) LookupTelegramSupportUser(id string) (*userdomain.User, error) {
+	switch id {
+	case "123":
+		return &userdomain.User{ID: 7, Email: "buyer@example.com", DisplayName: "Buyer", Status: "active"}, nil
+	case "124":
+		return &userdomain.User{ID: 8, Email: "telegram_124@login.local", DisplayName: "telegram_124@login.local", Status: "disabled"}, nil
+	case "125":
+		return nil, errors.New("database unavailable")
+	default:
+		return nil, nil
+	}
+}
+func TestSupportIdentityEndpoint(t *testing.T) {
+	r := gin.New()
+	RegisterRoutes(r, &Handler{Dependencies: Dependencies{UserAuthService: supportLookupStub{}}})
+	for _, tc := range []struct {
+		id       string
+		code     int
+		expected string
+	}{
+		{"123", 200, `{"bound":true,"user_id":7,"display_name":"Buyer","status":"active","masked_email":"b***@example.com"}`},
+		{"124", 200, `{"bound":true,"user_id":8,"display_name":"","status":"disabled","masked_email":""}`},
+		{"126", 200, `{"bound":false}`}, {"125", 500, ""}, {"0", 400, ""}, {"0123", 400, ""}, {"@name", 400, ""}, {"-123", 400, ""},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/identities/telegram/support", strings.NewReader(`{"channel_user_id":"`+tc.id+`"}`))
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != tc.code {
+				t.Fatalf("status %d: %s", w.Code, w.Body.String())
+			}
+			if tc.code != 200 {
+				return
+			}
+			var resp struct {
+				Data map[string]any `json:"data"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			var expected map[string]any
+			if err := json.Unmarshal([]byte(tc.expected), &expected); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(resp.Data, expected) {
+				t.Fatalf("unexpected data %v", resp.Data)
 			}
 		})
 	}

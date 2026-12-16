@@ -6,6 +6,7 @@ func RegisterRoutes(channel gin.IRoutes, handler *Handler) {
 	if channel == nil || handler == nil {
 		panic("channel routes: required dependency is nil")
 	}
+	channel.POST("/identities/telegram/support", handler.LookupTelegramSupportUser)
 	channel.POST("/identities/telegram/resolve", handler.ResolveTelegramIdentity)
 	channel.POST("/identities/telegram/provision", handler.ProvisionTelegramIdentity)
 	channel.POST("/identities/telegram/bind", handler.BindTelegramIdentity)

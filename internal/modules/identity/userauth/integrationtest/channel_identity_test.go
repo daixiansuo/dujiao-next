@@ -243,3 +243,32 @@ func TestBindTelegramChannelByEmailCodeRebindsPlaceholderIdentity(t *testing.T) 
 		t.Fatalf("expected verify code verified_at to be set")
 	}
 }
+
+func TestSupportLookupDoesNotProvisionOrSyncIdentity(t *testing.T) {
+	svc, db := setupUserAuthServiceChannelIdentityTest(t)
+	user := userdomain.User{Email: "test@example.com", PasswordHash: "hash", Status: constants.UserStatusDisabled}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Hour)
+	identity := externalidentitydomain.Identity{UserID: user.ID, Provider: constants.UserOAuthProviderTelegram, ProviderUserID: "8123456789", Username: "original", AvatarURL: "https://example.org/avatar", AuthAt: &now}
+	if err := db.Create(&identity).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 限制单连接只读，连更新时间这样的隐式写入也会令测试失败。
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.Exec("PRAGMA query_only=ON").Error; err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.LookupTelegramSupportUser(identity.ProviderUserID)
+	if err != nil || got == nil || got.ID != user.ID || got.Status != constants.UserStatusDisabled {
+		t.Fatalf("disabled user lookup failed: %v", err)
+	}
+	if got, err = svc.LookupTelegramSupportUser("812345678"); err != nil || got != nil {
+		t.Fatalf("unexpected partial match: %v", err)
+	}
+}

@@ -173,6 +173,7 @@ type SKUMappingRepository interface {
 }
 
 type IdentityService interface {
+	LookupTelegramSupportUser(channelUserID string) (*userdomain.User, error)
 	ResolveTelegramChannelIdentity(input TelegramIdentityInput) (*userdomain.User, *externalidentitydomain.Identity, error)
 	ProvisionTelegramChannelIdentity(input TelegramIdentityInput) (*userdomain.User, *externalidentitydomain.Identity, bool, error)
 	ProvisionTelegramChannelUserID(input TelegramIdentityInput) (uint, error)

@@ -52,6 +52,10 @@ func identityServiceInput(input channeltransport.TelegramIdentityInput) userauth
 	}
 }
 
+func (a identityAdapter) LookupTelegramSupportUser(channelUserID string) (*userdomain.User, error) {
+	return a.auth.LookupTelegramSupportUser(channelUserID)
+}
+
 func (a identityAdapter) ResolveTelegramChannelIdentity(input channeltransport.TelegramIdentityInput) (*userdomain.User, *externalidentitydomain.Identity, error) {
 	return a.auth.ResolveTelegramChannelIdentity(identityServiceInput(input))
 }
