@@ -45,3 +45,18 @@ test('range public stock returns bucket without exact count', () => {
   assert.equal(resolveSkuAvailableStock(product, sku), null)
   assert.deepEqual(resolveSkuStockDisplay(product, sku), { kind: 'range', min: 21, max: 50 })
 })
+
+test('自动发货只将 -1 视为无限库存，零库存和异常负数不可购买', () => {
+  const product = { fulfillment_type: 'auto' }
+  for (const [stock, expected] of [[-1, null], ['-1', null], [0, 0], [2, 2], [-2, 0], [-0.5, 0], ['invalid', 0]] as const) {
+    const sku = { auto_stock_available: stock }
+    assert.equal(resolveSkuAvailableStock(product, sku), expected, String(stock))
+  }
+  assert.deepEqual(resolveSkuStockDisplay(product, { auto_stock_available: -1 }), { kind: 'unlimited' })
+})
+
+test('自动发货隐藏库存时保留售罄状态，其他状态不暴露数量', () => {
+  const product = { fulfillment_type: 'auto', stock_quantity_hidden: true }
+  assert.equal(resolveSkuAvailableStock(product, { stock_status: 'out_of_stock', auto_stock_available: -1 }), 0)
+  assert.equal(resolveSkuAvailableStock(product, { stock_status: 'in_stock', auto_stock_available: 0 }), null)
+})

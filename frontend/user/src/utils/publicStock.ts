@@ -15,10 +15,18 @@ export type PublicStockDisplay =
   | { kind: 'range'; min: number; max: number }
   | { kind: 'range_plus'; min: number }
 
-const normalizeStockNumber = (value: unknown) => {
+// 上游自动发货的库存快照仅用 -1 表示无限，不能先取整或归零。
+export const normalizeAutoStock = (value: unknown) => {
   const numberValue = Number(value)
+  if (numberValue === -1) return -1
   if (!Number.isFinite(numberValue)) return 0
   return Math.max(Math.floor(numberValue), 0)
+}
+
+// 计算可购数量时用 null 表示不受库存限制，商品自身的限购仍生效。
+export const resolveAutoAvailableStock = (value: unknown) => {
+  const stock = normalizeAutoStock(value)
+  return stock === -1 ? null : stock
 }
 
 const normalizeManualStockTotal = (value: unknown) => {
@@ -64,9 +72,7 @@ export const resolveSkuAvailableStock = (product: any, sku: any): number | null 
     return Math.max(Math.floor(upstreamStock), 0)
   }
   if (product?.fulfillment_type === 'auto') {
-    const autoStock = Number(sku?.auto_stock_available ?? 0)
-    if (autoStock < 0) return null
-    return normalizeStockNumber(autoStock)
+    return resolveAutoAvailableStock(sku?.auto_stock_available)
   }
   const total = normalizeManualStockTotal(sku?.manual_stock_total)
   if (total === -1) return null

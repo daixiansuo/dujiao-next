@@ -165,6 +165,43 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+describe('product stock badges', () => {
+  const stockBadge = (id: number) => [...row(id).querySelectorAll('span')]
+    .find(el => /^(库存|剩余)/.test(el.textContent?.trim() ?? ''))!
+
+  it('shows the same unlimited badge for mapped auto and manual delivery', async () => {
+    savedProducts = [
+      { ...product(101), fulfillment_type: 'auto', is_mapped: true, auto_stock_available: -1 },
+      { ...product(102), manual_stock_total: -1 },
+    ]
+    await mount()
+    expect(stockBadge(101).textContent).toBe('库存不限')
+    expect(stockBadge(102).textContent).toBe('库存不限')
+    expect(stockBadge(101).className).toBe(stockBadge(102).className)
+    expect(stockBadge(101).classList.contains('bg-zinc-50')).toBe(true)
+  })
+
+  it('keeps finite counts and treats zero and negative values other than -1 as unavailable', async () => {
+    savedProducts = [
+      { ...product(101), fulfillment_type: 'auto', auto_stock_available: 5, auto_stock_total: 7, auto_stock_locked: 2, auto_stock_sold: 3 },
+      { ...product(102), fulfillment_type: 'auto', auto_stock_available: 0 },
+      { ...product(103), fulfillment_type: 'auto', auto_stock_available: -2 },
+      { ...product(104), fulfillment_type: 'auto', auto_stock_available: -0.5 },
+      { ...product(105), manual_stock_total: 4, manual_stock_locked: 1, manual_stock_sold: 2 },
+      { ...product(106), manual_stock_total: -0.5 },
+    ]
+    await mount()
+    expect(stockBadge(101).textContent).toBe('库存 5/7 · 锁定 2 · 已售 3')
+    expect(stockBadge(101).classList.contains('bg-emerald-50')).toBe(true)
+    for (const id of [102, 103, 104]) {
+      expect(stockBadge(id).textContent).toBe('库存 0/0 · 锁定 0 · 已售 0')
+      expect(stockBadge(id).classList.contains('bg-rose-50')).toBe(true)
+    }
+    expect(stockBadge(105).textContent).toBe('剩余 4 · 锁定 1 · 已售 2')
+    expect(stockBadge(106).textContent).toBe('剩余 0 · 锁定 0 · 已售 0')
+  })
+})
+
 describe('import batch filter', () => {
   const batch = '79cb330f-457f-4b77-a8ee-649d4d7fd1db'
 

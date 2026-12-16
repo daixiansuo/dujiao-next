@@ -1,5 +1,6 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { resolveAutoAvailableStock } from '../utils/publicStock'
 import { useCartStore, type CartItem } from '../stores/cart'
 import { useAppStore } from '../stores/app'
 import { amountToCents, centsToAmount, parseInteger } from '../utils/money'
@@ -115,12 +116,6 @@ export function useCart() {
     return getImageUrl(rawImage)
   }
 
-  const normalizeStockNumber = (value: unknown) => {
-    const numberValue = Number(value)
-    if (!Number.isFinite(numberValue)) return 0
-    return Math.max(Math.floor(numberValue), 0)
-  }
-
   const normalizeManualStockTotal = (value: unknown) => {
     const numberValue = Number(value)
     if (!Number.isFinite(numberValue)) return 0
@@ -155,7 +150,7 @@ export function useCart() {
       return Math.max(upstreamStock, 0)
     }
     if (item.fulfillmentType === 'auto') {
-      return normalizeStockNumber(item.skuAutoStockAvailable)
+      return resolveAutoAvailableStock(item.skuAutoStockAvailable)
     }
     const total = normalizeManualStockTotal(item.skuManualStockTotal)
     if (total === -1) return null

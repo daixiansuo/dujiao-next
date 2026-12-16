@@ -326,6 +326,7 @@ func collectManualInventoryAlertRows(product productdomain.Product, lowStockThre
 }
 
 func collectUpstreamInventoryAlertRows(product productdomain.Product, skuMappings []interface{}, lowStockThreshold int64) []dashboard.InventoryAlertRow {
+	const upstreamStockUnlimited = -1
 	result := make([]dashboard.InventoryAlertRow, 0)
 	activeSKUs := activeProductSKUs(product.SKUs)
 
@@ -358,6 +359,10 @@ func collectUpstreamInventoryAlertRows(product productdomain.Product, skuMapping
 			if !mapping.UpstreamIsActive {
 				continue
 			}
+			// 任一启用映射为无限库存时，商品汇总不告警。
+			if mapping.UpstreamStock == upstreamStockUnlimited {
+				return result
+			}
 			stock := int64(mapping.UpstreamStock)
 			if stock < 0 {
 				stock = 0
@@ -379,7 +384,8 @@ func collectUpstreamInventoryAlertRows(product productdomain.Product, skuMapping
 	// 有启用 SKU 的情况
 	for _, sku := range activeSKUs {
 		mapping, hasMapp := mappingByLocalSKU[sku.ID]
-		if !hasMapp || !mapping.UpstreamIsActive {
+		// 按规格独立判断，跳过无限库存时保留其他 SKU 的告警。
+		if !hasMapp || !mapping.UpstreamIsActive || mapping.UpstreamStock == upstreamStockUnlimited {
 			continue
 		}
 		available := int64(mapping.UpstreamStock)

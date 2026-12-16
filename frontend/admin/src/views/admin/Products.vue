@@ -209,12 +209,10 @@ const toSafeInt = (value: unknown) => {
   return Math.max(Math.floor(num), 0)
 }
 
-const toSafeStockTotal = (value: unknown) => {
+// 人工库存总量和自动可用量都只认 -1 为无限，取整前判断以免误判负小数。
+const toSafeStockQuantity = (value: unknown) => {
   const num = Number(value)
-  if (!Number.isFinite(num)) return 0
-  const integer = Math.floor(num)
-  if (integer === -1) return -1
-  return Math.max(integer, 0)
+  return num === -1 ? -1 : toSafeInt(num)
 }
 
 const isNotifiedError = (error: unknown) => {
@@ -226,7 +224,7 @@ const resolveManualStockMetrics = (product: AdminProduct) => {
   const activeRows = skuRows.filter((item: AdminProductSKU) => Boolean(item?.is_active))
   if (!activeRows.length) {
     return {
-      total: toSafeStockTotal(product?.manual_stock_total),
+      total: toSafeStockQuantity(product?.manual_stock_total),
       locked: toSafeInt(product?.manual_stock_locked),
       sold: toSafeInt(product?.manual_stock_sold),
     }
@@ -234,10 +232,10 @@ const resolveManualStockMetrics = (product: AdminProduct) => {
 
   const locked = activeRows.reduce((sum: number, item: AdminProductSKU) => sum + toSafeInt(item?.manual_stock_locked), 0)
   const sold = activeRows.reduce((sum: number, item: AdminProductSKU) => sum + toSafeInt(item?.manual_stock_sold), 0)
-  if (activeRows.some((item: AdminProductSKU) => toSafeStockTotal(item?.manual_stock_total) === -1)) {
+  if (activeRows.some((item: AdminProductSKU) => toSafeStockQuantity(item?.manual_stock_total) === -1)) {
     return { total: -1, locked, sold }
   }
-  const total = activeRows.reduce((sum: number, item: AdminProductSKU) => sum + toSafeStockTotal(item?.manual_stock_total), 0)
+  const total = activeRows.reduce((sum: number, item: AdminProductSKU) => sum + toSafeStockQuantity(item?.manual_stock_total), 0)
   return { total, locked, sold }
 }
 
@@ -254,10 +252,13 @@ const formatManualStockSummary = (product: AdminProduct) => {
 }
 
 const formatAutoStockSummary = (product: AdminProduct) => {
+  const available = toSafeStockQuantity(product?.auto_stock_available)
+  if (available === -1) {
+    return t('admin.products.stock.unlimited')
+  }
   const total = toSafeInt(product?.auto_stock_total)
   const locked = toSafeInt(product?.auto_stock_locked)
   const sold = toSafeInt(product?.auto_stock_sold)
-  const available = toSafeInt(product?.auto_stock_available)
   return t('admin.products.stock.summary', { total, locked, sold, available })
 }
 
@@ -294,20 +295,11 @@ const affiliateBadgeText = (product: AdminProduct) => {
   return t('admin.products.affiliate.custom', { rate })
 }
 
-const manualStockBadgeClass = (product: AdminProduct) => {
-  const total = resolveManualStockMetrics(product).total
-  if (total === -1) {
+const stockBadgeClass = (quantity: number) => {
+  if (quantity === -1) {
     return 'border-zinc-200 bg-zinc-50 text-zinc-700'
   }
-  if (total <= 0) {
-    return 'border-rose-200 bg-rose-50 text-rose-700'
-  }
-  return 'border-emerald-200 bg-emerald-50 text-emerald-700'
-}
-
-const autoStockBadgeClass = (product: AdminProduct) => {
-  const available = toSafeInt(product?.auto_stock_available)
-  if (available <= 0) {
+  if (quantity <= 0) {
     return 'border-rose-200 bg-rose-50 text-rose-700'
   }
   return 'border-emerald-200 bg-emerald-50 text-emerald-700'
@@ -805,14 +797,14 @@ watch(
                     <span
                       v-if="product.fulfillment_type === 'manual'"
                       class="rounded-full border px-2 py-0.5 text-[11px]"
-                      :class="manualStockBadgeClass(product)"
+                      :class="stockBadgeClass(resolveManualStockMetrics(product).total)"
                     >
                       {{ formatManualStockSummary(product) }}
                     </span>
                     <span
                       v-if="product.fulfillment_type === 'auto'"
                       class="rounded-full border px-2 py-0.5 text-[11px]"
-                      :class="autoStockBadgeClass(product)"
+                      :class="stockBadgeClass(toSafeStockQuantity(product.auto_stock_available))"
                     >
                       {{ formatAutoStockSummary(product) }}
                     </span>

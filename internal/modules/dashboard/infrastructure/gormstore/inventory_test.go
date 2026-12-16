@@ -181,6 +181,51 @@ func TestGetInventoryAlertItemsIncludesUpstreamProducts(t *testing.T) {
 	}
 }
 
+func TestCollectUpstreamInventoryAlertRowsUnlimitedStock(t *testing.T) {
+	mapping := func(skuID uint, stock int, active bool) map[string]interface{} {
+		return map[string]interface{}{
+			"local_sku_id":       skuID,
+			"upstream_stock":     stock,
+			"upstream_is_active": active,
+		}
+	}
+
+	t.Run("混合规格只保留启用且有限的异常库存", func(t *testing.T) {
+		product := productdomain.Product{SKUs: []productdomain.ProductSKU{
+			{ID: 1, IsActive: true}, {ID: 2, IsActive: true}, {ID: 3, IsActive: true},
+			{ID: 4, IsActive: true}, {ID: 5, IsActive: true}, {ID: 6, IsActive: false},
+		}}
+		rows := collectUpstreamInventoryAlertRows(product, []interface{}{
+			mapping(1, -1, true), mapping(2, 0, true), mapping(3, 5, true),
+			mapping(4, -2, true), mapping(5, 0, false), mapping(6, 0, true),
+		}, 5)
+		if len(rows) != 3 ||
+			rows[0].SKUID != 2 || rows[0].AvailableStock != 0 || rows[0].AlertType != constants.NotificationAlertTypeOutOfStockProducts ||
+			rows[1].SKUID != 3 || rows[1].AvailableStock != 5 || rows[1].AlertType != constants.NotificationAlertTypeLowStockProducts ||
+			rows[2].SKUID != 4 || rows[2].AvailableStock != 0 || rows[2].AlertType != constants.NotificationAlertTypeOutOfStockProducts {
+			t.Fatalf("unexpected SKU alerts: %+v", rows)
+		}
+	})
+
+	t.Run("商品汇总中有启用的无限库存时不告警", func(t *testing.T) {
+		rows := collectUpstreamInventoryAlertRows(productdomain.Product{}, []interface{}{
+			mapping(1, 2, true), mapping(2, -1, true),
+		}, 5)
+		if len(rows) != 0 {
+			t.Fatalf("unexpected product alerts: %+v", rows)
+		}
+	})
+
+	t.Run("停用的无限库存和异常负值不掩盖商品低库存", func(t *testing.T) {
+		rows := collectUpstreamInventoryAlertRows(productdomain.Product{}, []interface{}{
+			mapping(1, 2, true), mapping(2, -1, false), mapping(3, -2, true),
+		}, 5)
+		if len(rows) != 1 || rows[0].SKUID != 0 || rows[0].AvailableStock != 2 || rows[0].AlertType != constants.NotificationAlertTypeLowStockProducts {
+			t.Fatalf("unexpected product alerts: %+v", rows)
+		}
+	})
+}
+
 func TestGetInventoryAlertItemsFallsBackToProductLevelWhenOnlyInactiveAutoSKUHasStock(t *testing.T) {
 	repo, db := setupDashboardRepositoryTest(t)
 	if err := db.AutoMigrate(&cardsecretdomain.Secret{}); err != nil {
