@@ -166,19 +166,34 @@ func (r *SKUStore) SetInactive(id uint) error {
 		Update("is_active", false).Error
 }
 
-// UpdateSyncFields 同步规格与可选价格，绝不回写旧快照中的启用状态。
-func (r *SKUStore) UpdateSyncFields(item *productdomain.ProductSKU, applyPrice bool) error {
+// UpdateSyncFields 只写变化的规格、成本和售价，保留并发编辑的字段和启用状态。
+func (r *SKUStore) UpdateSyncFields(item *productdomain.ProductSKU, fields productcontract.SKUSyncFields) error {
 	if item == nil {
 		return errors.New("sku is nil")
 	}
-	updates := map[string]interface{}{"spec_values_json": item.SpecValuesJSON}
-	if applyPrice {
+	updates := map[string]interface{}{}
+	if fields.Specification {
+		updates["spec_values_json"] = item.SpecValuesJSON
+	}
+	if fields.Price {
 		updates["price_amount"] = item.PriceAmount
+	}
+	if fields.Cost {
 		updates["cost_price_amount"] = item.CostPriceAmount
 	}
-	return r.db.Model(&productdomain.ProductSKU{}).
-		Where("id = ? AND deleted_at IS NULL", item.ID).
-		Updates(updates).Error
+	if len(updates) == 0 {
+		return nil
+	}
+	result := r.db.Model(&productdomain.ProductSKU{}).
+		Where("id = ? AND product_id = ? AND deleted_at IS NULL", item.ID, item.ProductID).
+		Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // UpdatePrices 只写售价和成本，保留并发停售、库存及规格修改；记录消失时不能误报成功。

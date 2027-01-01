@@ -474,6 +474,15 @@ func TestAdminOrdersFindAndDisplayUpstreamNumbersAcrossSplitOrders(t *testing.T)
 			}
 		}
 	}
+	for _, tc := range []struct {
+		fragment string
+		count    int64
+	}{{"OO", 1}, {"THE", 0}} {
+		rows, total, err := orderRepo.ListAdmin(ordercontract.ListFilter{OrderNo: tc.fragment, UpstreamOrderNo: "UP-B", Page: 1, PageSize: 10})
+		if err != nil || total != tc.count || int64(len(rows)) != tc.count || (total == 1 && rows[0].ID != root.ID) {
+			t.Fatalf("combined filters %q: total=%d err=%v", tc.fragment, total, err)
+		}
+	}
 	numbers, err := procRepo.UpstreamOrderNumbers([]uint{root.ID})
 	if err != nil || len(numbers) != 1 || !slices.Equal(numbers[root.ID], []string{"UP-A", "UP-B"}) {
 		t.Fatalf("numbers for one page: %v, %v", numbers, err)

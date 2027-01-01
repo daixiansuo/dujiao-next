@@ -212,7 +212,7 @@ func TestOtherProductQueriesRetainExistingList(t *testing.T) {
 			case "exact":
 				_, _, err = service.ListPublicExact("", 1, 20)
 			case "upstream":
-				_, _, err = service.ListForUpstreamSync(nil, true, 1, 20)
+				_, _, err = service.ListForUpstreamSync(nil, true, 1, 20, 0)
 			case "admin":
 				_, _, err = service.ListAdmin(productcontract.ListFilter{Page: 1, PageSize: 20})
 			}
@@ -223,5 +223,14 @@ func TestOtherProductQueriesRetainExistingList(t *testing.T) {
 				t.Fatalf("%s must use the original list query, got %#v", name, products)
 			}
 		})
+	}
+}
+
+func TestUpstreamSyncUsesExactCategory(t *testing.T) {
+	products := &productRepositoryStub{}
+	service := NewService(Options{Products: products})
+	_, _, err := service.ListForUpstreamSync(nil, true, 1, 20, 42)
+	if err != nil || !reflect.DeepEqual(products.filter.CategoryIDs, []uint{42}) || products.filter.OnlyActive {
+		t.Fatalf("expected exact category including inactive products, got %#v err=%v", products.filter, err)
 	}
 }

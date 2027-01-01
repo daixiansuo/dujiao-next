@@ -2,6 +2,7 @@ package productwrite
 
 import (
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
+	"time"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
@@ -86,6 +87,7 @@ func NewWriteService(options Options) *WriteService {
 
 // CreateProductInput 创建或完整更新商品的输入。
 type CreateProductInput struct {
+	ExpectedUpdatedAt    *time.Time
 	CategoryID           uint
 	Slug                 string
 	SeoMetaJSON          map[string]interface{}

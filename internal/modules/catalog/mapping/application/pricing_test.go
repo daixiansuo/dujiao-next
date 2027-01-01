@@ -199,8 +199,12 @@ func (m *markupReapplyProducts) Update(item *productdomain.Product) error {
 }
 
 func (m *markupReapplyProducts) QuickUpdate(id string, fields map[string]interface{}) error {
-	m.items[id].PriceAmount = fields["price_amount"].(money.Amount)
-	m.items[id].CostPriceAmount = fields["cost_price_amount"].(money.Amount)
+	if price, ok := fields["price_amount"].(money.Amount); ok {
+		m.items[id].PriceAmount = price
+	}
+	if cost, ok := fields["cost_price_amount"].(money.Amount); ok {
+		m.items[id].CostPriceAmount = cost
+	}
 	return nil
 }
 
@@ -366,7 +370,7 @@ func TestRecalcProductPriceUpdatesOnlyIndependentMinimumPrices(t *testing.T) {
 			svc := &Service{products: products, skus: skuReader}
 			product := &productdomain.Product{ID: 42, PriceAmount: amount("100"), CostPriceAmount: amount("90")}
 
-			err := svc.recalcProductPrice(product)
+			err := svc.recalcProductPrice(product, false)
 			wantErr := tc.listErr
 			if wantErr == nil {
 				wantErr = tc.updateErr
@@ -402,4 +406,23 @@ func TestRecalcProductPriceUpdatesOnlyIndependentMinimumPrices(t *testing.T) {
 func (r *productPriceSKUReader) ListByProduct(productID uint, onlyActive bool) ([]productdomain.ProductSKU, error) {
 	r.productID, r.onlyActive = productID, onlyActive
 	return r.skus, r.err
+}
+
+func TestCategoryPricingReadyRequiresCompleteAncestry(t *testing.T) {
+	conn := &siteconnectiondomain.Connection{CategoryMarkups: jsonmap.JSON{"7": float64(20)}}
+	for _, tc := range []struct {
+		name    string
+		parents map[uint]uint
+		want    bool
+	}{
+		{"missing child", map[uint]uint{7: 0}, false},
+		{"missing parent", map[uint]uint{1: 2}, false},
+		{"cycle", map[uint]uint{1: 2, 2: 1}, false},
+		{"explicit root", map[uint]uint{1: 2, 2: 0}, true},
+		{"configured parent", map[uint]uint{1: 7}, true},
+	} {
+		if got := categoryPricingReady(conn, 1, tc.parents); got != tc.want {
+			t.Errorf("%s: ready=%v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

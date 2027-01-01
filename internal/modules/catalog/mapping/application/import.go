@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"regexp"
@@ -154,17 +155,14 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 		return nil, err
 	}
 
-	// 下载图片到本地
-	localImages := s.downloadImages(ctx, adapter, upProduct.Images)
-
-	// 下载 Content 中引用的图片
-	localContent := s.downloadContentImages(ctx, adapter, upProduct.Content)
-
 	// 确定交付类型：上游商品映射后统一使用 upstream 类型
 	fulfillmentType := constants.FulfillmentTypeUpstream
 
 	// 解析价格（先汇率转换，再应用加价比例）
 	exchangeRate := conn.ExchangeRate
+	if !exchangeRate.IsPositive() {
+		return nil, siteconnectioncontract.ErrInvalid
+	}
 	// 加价按上游分类解析：分类自身 → 父分类 → 连接默认加价。
 	// 配置了分类加价却拿不到分类树时，宁可整条导入失败，也不能按默认加价把价格写低。
 	var categoryParents map[uint]uint
@@ -182,6 +180,9 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 			categoryParents = parents
 		}
 	}
+	if !categoryPricingReady(conn, upProduct.CategoryID, categoryParents) {
+		return nil, mappingcontract.ErrUpstreamCategoryUnavailable
+	}
 	markupPercent := ResolveCategoryMarkup(conn.PriceMarkupPercent, conn.CategoryMarkups, upProduct.CategoryID, categoryParents)
 	roundingMode := conn.PriceRoundingMode
 
@@ -198,6 +199,9 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 		if priceErr != nil && !found {
 			return nil, fmt.Errorf("parse upstream product price: %w", priceErr)
 		}
+		if upstreamPrice.IsNegative() {
+			return nil, upstream.ErrUpstreamInvalidResponse
+		}
 	}
 	costPriceAmount := convertCurrency(upstreamPrice, exchangeRate)
 	priceAmount := CalculateLocalPrice(upstreamPrice, exchangeRate, markupPercent, conn.PriceMarkupAmount.Decimal, conn.PriceMarkupMode, roundingMode)
@@ -210,6 +214,12 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 		}
 		slug = picked
 	}
+
+	// 下载图片到本地
+	localImages := s.downloadImages(ctx, adapter, upProduct.Images)
+
+	// 下载 Content 中引用的图片
+	localContent := s.downloadContentImages(ctx, adapter, upProduct.Content)
 
 	// 上游导入的对接商品默认不参与返利：利润空间由上游定价决定，不能悄悄跟随全站比例；需要返利时由管理员手动开启。
 	zeroAffiliateRate := money.FromDecimal(decimal.Zero)
@@ -276,12 +286,13 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 		// 如果没有 SKU，创建默认 SKU
 		if len(upProduct.SKUs) == 0 {
 			defaultSKU := productdomain.ProductSKU{
-				ProductID:      product.ID,
-				SKUCode:        productdomain.DefaultSKUCode,
-				SpecValuesJSON: jsonmap.JSON{},
-				PriceAmount:    money.FromDecimal(priceAmount.Round(2)),
-				IsActive:       true,
-				SortOrder:      0,
+				ProductID:       product.ID,
+				SKUCode:         productdomain.DefaultSKUCode,
+				CostPriceAmount: product.CostPriceAmount,
+				SpecValuesJSON:  jsonmap.JSON{},
+				PriceAmount:     money.FromDecimal(priceAmount.Round(2)),
+				IsActive:        true,
+				SortOrder:       0,
 			}
 			if err := repos.SKUs.Create(&defaultSKU); err != nil {
 				return fmt.Errorf("create default sku: %w", err)
@@ -306,7 +317,7 @@ func (s *Service) importUpstreamProductData(connectionID uint, conn *siteconnect
 			upstreamFulfillmentType = constants.FulfillmentTypeManual
 		}
 
-		now := time.Now()
+		now := time.Now().UTC()
 		upstreamStatus := mappingdomain.UpstreamStatusActive
 		if !upProduct.IsActive {
 			upstreamStatus = mappingdomain.UpstreamStatusInactive
@@ -371,9 +382,13 @@ func (s *Service) fetchUpstreamCategoryMap(ctx context.Context, adapter upstream
 	if err != nil {
 		return nil, err
 	}
+	return upstreamCategoryMap(catResult)
+}
+
+func upstreamCategoryMap(catResult *upstream.CategoryListResult) (map[uint]upstream.UpstreamCategory, error) {
 	// 适配器把分类接口 404 当成「旧版上游不支持」返回空列表；这里不能当成一棵空树，
 	// 否则继承父分类加价的商品会被按默认加价改价。
-	if !catResult.Supported {
+	if catResult == nil || !catResult.Supported {
 		return nil, errors.New("upstream does not support categories")
 	}
 	catMap := make(map[uint]upstream.UpstreamCategory, len(catResult.Categories))
@@ -415,7 +430,7 @@ func createSKUMappings(
 		}
 
 		upPrice, _ := decimal.NewFromString(upSKU.PriceAmount)
-		now := time.Now()
+		now := time.Now().UTC()
 		skuMapping := &mappingdomain.SKUMapping{
 			ProductMappingID: mappingID,
 			LocalSKUID:       localSKU.ID,
@@ -758,6 +773,7 @@ type catalogCache struct {
 type catalogEntry struct {
 	mu      sync.Mutex
 	updated time.Time
+	source  [sha256.Size]byte
 	expires time.Time // 仅由缓存锁保护
 	version string
 	items   []CatalogItem
@@ -765,9 +781,12 @@ type catalogEntry struct {
 }
 
 type catalogScan struct {
-	page, size, total int
-	seen              map[uint]bool
-	complete, invalid bool
+	page, size, total                 int
+	categoryID                        uint
+	includeInactive, includesInactive bool
+	maxPages                          int
+	seen                              map[uint]bool
+	complete, invalid                 bool
 	// 只有浏览允许漂移后继续。正式扫描和计数不可消费变动的目录。
 	preview, changed     bool
 	reason               string
@@ -787,9 +806,11 @@ func (c *catalogCache) entry(conn *siteconnectiondomain.Connection) *catalogEntr
 			delete(c.entries, id)
 		}
 	}
+	// 凭证、协议或地址切换时，即使更新时间精度不足也不能续用旧目录。缓存只保存来源摘要。
+	source := sha256.Sum256([]byte(strings.Join([]string{conn.Protocol, conn.BaseURL, conn.ApiKey, conn.ApiSecret}, "\x00")))
 	e := c.entries[conn.ID]
-	if e == nil || !conn.UpdatedAt.Equal(e.updated) {
-		e = &catalogEntry{updated: conn.UpdatedAt, expires: now.Add(catalogTTL)}
+	if e == nil || e.source != source || !conn.UpdatedAt.Equal(e.updated) {
+		e = &catalogEntry{updated: conn.UpdatedAt, source: source, expires: now.Add(catalogTTL)}
 		c.entries[conn.ID] = e
 	}
 	return e
@@ -802,10 +823,13 @@ func (s *catalogScan) stop(reason string) {
 // 页码与去重后的商品数量分别推进。总数相等也不能将曾经漂移过的目录认定为完整。
 func (s *catalogScan) next(ctx context.Context, adapter upstream.Adapter) ([]upstream.UpstreamProduct, error) {
 	s.returned, s.duplicates = 0, 0
+	if s.maxPages <= 0 {
+		s.maxPages = maxUpstreamProductPages
+	}
 	var r *upstream.ProductListResult
 	for {
 		var err error
-		r, err = adapter.ListProducts(ctx, upstream.ListProductsOpts{Page: s.page + 1, PageSize: s.size})
+		r, err = adapter.ListProducts(ctx, upstream.ListProductsOpts{Page: s.page + 1, PageSize: s.size, CategoryID: s.categoryID, IncludeInactive: s.includeInactive})
 		if err == nil {
 			break
 		}
@@ -823,8 +847,19 @@ func (s *catalogScan) next(ctx context.Context, adapter upstream.Adapter) ([]ups
 		}
 		return nil, err
 	}
-	if r == nil || r.Total < 0 || r.PageSize < 0 {
+	if r == nil || r.Total < 0 || r.Page < 0 || r.PageSize < 0 || (r.PageSize > 0 && len(r.Items) > r.PageSize) {
 		s.stop("invalid_response")
+		return nil, nil
+	}
+	// 每页都必须确认查询范围，防止分类子集被误用为完整目录。
+	if r.CategoryID != s.categoryID {
+		s.stop("category_mismatch")
+		return nil, nil
+	}
+	if s.page == 0 {
+		s.includesInactive = r.IncludesInactive
+	} else if r.IncludesInactive != s.includesInactive {
+		s.stop("scope_changed")
 		return nil, nil
 	}
 	s.returned = len(r.Items)
@@ -848,6 +883,10 @@ func (s *catalogScan) next(ctx context.Context, adapter upstream.Adapter) ([]ups
 	s.page++
 	items := make([]upstream.UpstreamProduct, 0, len(r.Items))
 	for _, p := range r.Items {
+		if s.categoryID != 0 && p.CategoryID != s.categoryID {
+			s.stop("category_mismatch")
+			return nil, nil
+		}
 		if p.ID == 0 {
 			s.stop("invalid_response")
 			return items, nil
@@ -869,7 +908,7 @@ func (s *catalogScan) next(ctx context.Context, adapter upstream.Adapter) ([]ups
 		s.stop("empty_page")
 	case len(items) == 0:
 		s.stop("repeated_page")
-	case s.page >= maxUpstreamProductPages:
+	case s.page >= s.maxPages:
 		s.stop("max_pages")
 	case !s.changed && len(s.seen) > s.total:
 		s.stop("invalid_response")
@@ -1031,6 +1070,9 @@ func listAllUpstreamProducts(ctx context.Context, adapter upstream.Adapter, page
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("fetch upstream products page %d (page_size=%d): %w", page, pageSize, err)
+		}
+		if result == nil || result.CategoryID != 0 {
+			return nil, ErrCatalogIncomplete
 		}
 		if len(result.Items) == 0 {
 			// 翻页期间上游可能刚好新增/下架商品，导致 total 与实际可翻到的数量不一致，

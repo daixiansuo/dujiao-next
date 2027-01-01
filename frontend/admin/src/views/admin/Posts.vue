@@ -22,6 +22,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { notifyError } from '@/utils/notify'
 import { confirmAction } from '@/utils/confirm'
 import { useFormValidation, rules } from '@/composables/useFormValidation'
+import { hasDraft, useFormDraft } from '@/composables/useFormDraft'
 
 interface RelatedProductRef {
   id: number
@@ -46,6 +47,7 @@ const isEditing = ref(false)
 const currentTab = ref(route.params.type === 'notice' ? 'notice' : 'blog')
 const currentLang = ref('zh-CN')
 const submitting = ref(false)
+const loadingRelated = ref(false)
 
 watch(currentTab, (tab) => {
   pagination.page = 1
@@ -82,7 +84,51 @@ const form = reactive({
   product_ids: [] as number[],
 })
 
+const newPostDraftKey = () => `post-new-${currentTab.value}`
+const postDraftKey = (postId: number) => (postId > 0 ? `post-${postId}` : newPostDraftKey())
+
 const relatedProducts = ref<RelatedProductRef[]>([])
+const postDraft = useFormDraft({
+  key: () => (showModal.value && !loadingRelated.value ? postDraftKey(isEditing.value ? form.id : 0) : ''),
+  snapshot: () => ({
+    id: form.id,
+    title: { ...form.title },
+    slug: form.slug,
+    summary: { ...form.summary },
+    content: { ...form.content },
+    type: form.type,
+    thumbnail: form.thumbnail,
+    is_published: form.is_published,
+    category_id: form.category_id,
+    product_ids: [...form.product_ids],
+    related: [...relatedProducts.value],
+  }),
+  apply: ({ related, ...draft }) => {
+    if (draft.id !== form.id) return
+    relatedProducts.value = related
+    Object.assign(form, draft)
+  },
+  hasContent: (draft) =>
+    Object.values(draft.title || {}).some((value) => String(value || '').trim() !== '') ||
+    String(draft.slug || '').trim() !== '' ||
+    Object.values(draft.content || {}).some((value) => String(value || '').trim() !== ''),
+})
+
+const offerDraftRestore = async (key: string) => {
+  if (!hasDraft(key)) return
+  const restore = await confirmAction({
+    description: t('draft.found'),
+    confirmText: t('draft.restore'),
+    cancelText: t('draft.discard'),
+  })
+  if (!showModal.value || key !== postDraftKey(isEditing.value ? form.id : 0)) return
+  if (restore) {
+    postDraft.restore(key)
+  } else {
+    postDraft.clear(key)
+  }
+}
+
 const productSearch = ref('')
 const productSearchResults = ref<RelatedProductRef[]>([])
 const productSearchLoading = ref(false)
@@ -98,11 +144,14 @@ const resetRelatedProductsState = () => {
 const fetchPostRelatedProducts = async (postId: number) => {
   try {
     const res = await adminAPI.getPostRelatedProducts(postId)
+    if (!showModal.value || form.id !== postId) return
     relatedProducts.value = (res.data.data || []) as RelatedProductRef[]
     form.product_ids = relatedProducts.value.map((p) => p.id)
   } catch {
-    relatedProducts.value = []
-    form.product_ids = []
+    if (!showModal.value || form.id !== postId) return
+    // 加载失败时不能把旧文章的关联商品当作空列表保存。
+    closeModal()
+    notifyError(t('common.api.requestFailed'))
   }
 }
 
@@ -246,6 +295,7 @@ const changePageSize = (size: number) => {
 }
 
 const openCreateModal = () => {
+  loadingRelated.value = false
   isEditing.value = false
   currentLang.value = 'zh-CN'
   clearErrors()
@@ -263,9 +313,11 @@ const openCreateModal = () => {
     product_ids: [],
   })
   showModal.value = true
+  postDraft.markClean()
+  void offerDraftRestore(newPostDraftKey())
 }
 
-const openEditModal = (post: AdminPost) => {
+const openEditModal = async (post: AdminPost) => {
   isEditing.value = true
   currentLang.value = 'zh-CN'
   resetRelatedProductsState()
@@ -281,10 +333,15 @@ const openEditModal = (post: AdminPost) => {
     category_id: post.category_id ?? null,
     product_ids: [],
   })
+  loadingRelated.value = post.type === 'blog'
   showModal.value = true
-  if (post.type === 'blog') {
-    fetchPostRelatedProducts(post.id)
+  if (loadingRelated.value) {
+    await fetchPostRelatedProducts(post.id)
+    if (!showModal.value || form.id !== post.id) return
+    loadingRelated.value = false
   }
+  postDraft.markClean()
+  void offerDraftRestore(postDraftKey(post.id))
 }
 
 const closeModal = () => {
@@ -293,6 +350,7 @@ const closeModal = () => {
 }
 
 const handleSubmit = async () => {
+  if (loadingRelated.value || submitting.value) return
   if (!validate({ slug: form.slug, type: form.type, title: form.title['zh-CN'] } as Record<string, unknown>)) return
   submitting.value = true
   try {
@@ -305,6 +363,7 @@ const handleSubmit = async () => {
     } else {
       await adminAPI.createPost(payload)
     }
+    postDraft.clear(postDraftKey(isEditing.value ? form.id : 0))
     closeModal()
     fetchPosts()
   } catch (err) {
@@ -625,7 +684,7 @@ watch(
 
           <div class="flex flex-col-reverse gap-3 border-t border-border pt-6 sm:flex-row sm:justify-end">
             <Button type="button" variant="outline" class="w-full sm:w-auto" @click="closeModal">{{ t('admin.common.cancel') }}</Button>
-            <Button type="submit" class="w-full sm:w-auto" :disabled="submitting">
+            <Button type="submit" class="w-full sm:w-auto" :disabled="submitting || loadingRelated">
               {{ isEditing ? t('admin.posts.actions.saveChanges') : t('admin.posts.actions.publishNow') }}
             </Button>
           </div>

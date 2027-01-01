@@ -17,8 +17,10 @@ import (
 
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
+	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	siteconnectiondomain "github.com/dujiao-next/internal/modules/siteconnection/domain"
 
 	categoryapp "github.com/dujiao-next/internal/modules/catalog/category/application"
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
@@ -34,6 +36,8 @@ import (
 	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/shopspring/decimal"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -91,29 +95,39 @@ func setupPostgresIntegrationDB(t *testing.T) *gorm.DB {
 		t.Skip("skip postgres integration test: TEST_POSTGRES_DSN is empty")
 	}
 
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	// 每个测试都使用独立命名空间，不能清空本地商城正在使用的表。
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		t.Fatalf("open postgres failed: %v", err)
+		t.Fatal("invalid test PostgreSQL configuration")
 	}
-
-	cleanupModels := []interface{}{
-		&orderdomain.OrderItem{},
-		&paymentdomain.Payment{},
-		&orderdomain.Order{},
-		&contentdomain.PostProduct{},
-		&productdomain.ProductSKU{},
-		&productdomain.Product{},
-		&categorydomain.Category{},
-		&contentdomain.Banner{},
-		&contentdomain.Post{},
+	admin := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = admin.Close() })
+	schema := fmt.Sprintf("catalog_integration_%d", time.Now().UnixNano())
+	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
 	}
-	_ = db.Migrator().DropTable(cleanupModels...)
+	t.Cleanup(func() {
+		if _, err := admin.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg = cfg.Copy()
+	cfg.RuntimeParams["search_path"] = schema
+	pool := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = pool.Close() })
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// product_skus 必须建表：商品搜索条件里含有对 product_skus 的 EXISTS 子查询
 	if err := db.AutoMigrate(
 		&categorydomain.Category{},
 		&productdomain.Product{},
 		&productdomain.ProductSKU{},
+		&siteconnectiondomain.Connection{},
+		&mappingdomain.Mapping{},
+		&mappingdomain.SKUMapping{},
 		&contentdomain.Post{},
 		&contentdomain.PostProduct{},
 		&contentdomain.Banner{},
@@ -123,14 +137,6 @@ func setupPostgresIntegrationDB(t *testing.T) *gorm.DB {
 	); err != nil {
 		t.Fatalf("migrate postgres models failed: %v", err)
 	}
-
-	t.Cleanup(func() {
-		_ = db.Migrator().DropTable(cleanupModels...)
-		sqlDB, err := db.DB()
-		if err == nil {
-			_ = sqlDB.Close()
-		}
-	})
 
 	return db
 }

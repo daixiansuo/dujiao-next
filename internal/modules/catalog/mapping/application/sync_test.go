@@ -3,11 +3,13 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	settingsintegration "github.com/dujiao-next/internal/modules/settings/schema/integration"
 	siteconnectiondomain "github.com/dujiao-next/internal/modules/siteconnection/domain"
@@ -155,8 +157,12 @@ func (r *recordingSKURepo) GetByID(_ uint) (*productdomain.ProductSKU, error) {
 
 func (r *recordingSKURepo) SetInactive(_ uint) error { return nil }
 
-func (r *recordingSKURepo) UpdateSyncFields(item *productdomain.ProductSKU, _ bool) error {
+func (r *recordingSKURepo) UpdateSyncFields(item *productdomain.ProductSKU, _ productcontract.SKUSyncFields) error {
 	return r.Update(item)
+}
+
+func (r *recordingSKURepo) ListByProduct(_ uint, _ bool) ([]productdomain.ProductSKU, error) {
+	return nil, nil
 }
 
 // 分类接口报错时，已启用自动同步价格的商品售价必须保持不变。
@@ -272,6 +278,93 @@ func TestSyncProductNewSKUUsesParentCategoryMarkupWhenAutoSyncDisabled(t *testin
 	}
 }
 
+// 批发价与 SKU 售价一样受「同步时自动更新价格」开关控制：
+// 关闭时，本地清除或修改过的批发价不能被同步写回上游的阶梯。
+func TestSyncWholesalePricesFollowsAutoSyncPrice(t *testing.T) {
+	upProduct := &upstream.UpstreamProduct{
+		ID:          20,
+		IsActive:    true,
+		PriceAmount: "10",
+		WholesalePrices: productdomain.WholesalePriceTiers{
+			{MinQuantity: 10, UnitPrice: money.FromDecimal(decimal.NewFromInt(8))},
+		},
+	}
+	syncPaths := map[string]func(*Service, *mappingdomain.Mapping, *siteconnectiondomain.Connection) error{
+		"single": func(s *Service, _ *mappingdomain.Mapping, _ *siteconnectiondomain.Connection) error {
+			return s.SyncProduct(1)
+		},
+		"batch": func(s *Service, mapping *mappingdomain.Mapping, conn *siteconnectiondomain.Connection) error {
+			now := time.Now()
+			return s.syncProductFromData(mapping, conn, upProduct, &now, nil, true)
+		},
+	}
+	for name, runSync := range syncPaths {
+		for _, autoSync := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/auto_sync_price=%t", name, autoSync), func(t *testing.T) {
+				conn := &siteconnectiondomain.Connection{
+					ID:                 1,
+					ExchangeRate:       decimal.NewFromInt(1),
+					PriceMarkupPercent: decimal.NewFromInt(50),
+					AutoSyncPrice:      autoSync,
+					PriceRoundingMode:  "none",
+				}
+				mapping := &mappingdomain.Mapping{ID: 1, ConnectionID: 1, LocalProductID: 10, UpstreamProductID: 20}
+				products := &wholesaleProductRepo{}
+				svc := &Service{
+					mappings:    staticMappingRepo{mapping: mapping},
+					connections: staticConnectionProvider{conn: conn, adapter: &parentCategoryAdapter{product: upProduct}},
+					products:    products,
+					skus:        emptySKURepo{},
+					skuMappings: &recordingSKUMappingRepo{},
+				}
+
+				bindFakeAvailabilityTransaction(svc)
+				if err := runSync(svc, mapping, conn); err != nil {
+					t.Fatalf("sync failed: %v", err)
+				}
+				if mapping.LastSyncedAt == nil {
+					t.Fatal("sync did not run to completion")
+				}
+				if !autoSync {
+					if len(products.wholesaleWrites) != 0 {
+						t.Fatalf("wholesale prices must be kept when auto price sync is off, got %+v", products.wholesaleWrites)
+					}
+					return
+				}
+				if len(products.wholesaleWrites) != 1 || len(products.wholesaleWrites[0]) != 1 {
+					t.Fatalf("expected one wholesale tier to be synced, got %+v", products.wholesaleWrites)
+				}
+				// 上游 8 × (1 + 50%) = 12
+				if got := products.wholesaleWrites[0][0].UnitPrice.String(); got != "12.00" {
+					t.Fatalf("wholesale unit price = %s, want 12.00", got)
+				}
+			})
+		}
+	}
+}
+
+// wholesaleProductRepo 记录写回本地商品的批发价。
+type wholesaleProductRepo struct {
+	staticProductRepo
+	wholesaleWrites []productdomain.WholesalePriceTiers
+}
+
+func (r *wholesaleProductRepo) QuickUpdate(_ string, fields map[string]interface{}) error {
+	if tiers, ok := fields["wholesale_prices"].(productdomain.WholesalePriceTiers); ok {
+		r.wholesaleWrites = append(r.wholesaleWrites, tiers)
+	}
+	return nil
+}
+
+// emptySKURepo 模拟没有本地 SKU 的商品。
+type emptySKURepo struct {
+	mappingcontract.AvailabilitySKURepository
+}
+
+func (emptySKURepo) ListByProduct(_ uint, _ bool) ([]productdomain.ProductSKU, error) {
+	return nil, nil
+}
+
 // parentCategoryAdapter 返回「分类 2 的父分类是 1」的分类树，商品接口正常返回。
 type parentCategoryAdapter struct {
 	upstream.Adapter
@@ -311,7 +404,18 @@ func (r *creatingSKURepo) GetByID(_ uint) (*productdomain.ProductSKU, error) {
 
 func (r *creatingSKURepo) SetInactive(_ uint) error { return nil }
 
-func (r *creatingSKURepo) UpdateSyncFields(_ *productdomain.ProductSKU, _ bool) error { return nil }
+func (r *creatingSKURepo) UpdateSyncFields(_ *productdomain.ProductSKU, _ productcontract.SKUSyncFields) error {
+	return nil
+}
+func (r *creatingSKURepo) ListByProduct(_ uint, onlyActive bool) ([]productdomain.ProductSKU, error) {
+	out := make([]productdomain.ProductSKU, 0, len(r.created))
+	for _, sku := range r.created {
+		if !onlyActive || sku.IsActive {
+			out = append(out, *sku)
+		}
+	}
+	return out, nil
+}
 
 // recordingSKUMappingRepo 接受新映射写入，不关心内容。
 type recordingSKUMappingRepo struct {
@@ -385,5 +489,314 @@ func TestUpstreamCategoryParentsRejectsUnsupportedUpstream(t *testing.T) {
 	conn := &siteconnectiondomain.Connection{ID: 1, CategoryMarkups: jsonmap.JSON{"1": float64(50)}}
 	if _, ok := (&Service{}).upstreamCategoryParents(context.Background(), unsupportedCategoryAdapter{}, conn); ok {
 		t.Fatal("expected ok=false when upstream does not support categories")
+	}
+}
+
+// staticSKUMappingRepo 返回固定的 SKU 映射列表。
+type staticSKUMappingRepo struct {
+	recordingSKUMappingRepo
+	mappings []mappingdomain.SKUMapping
+}
+
+func (r *staticSKUMappingRepo) ListByProductMapping(_ uint) ([]mappingdomain.SKUMapping, error) {
+	return r.mappings, nil
+}
+
+func (r *staticSKUMappingRepo) Update(_ *mappingdomain.SKUMapping) error { return nil }
+
+func (r *staticSKUMappingRepo) Create(_ *mappingdomain.SKUMapping) error { return nil }
+
+// costSyncSKURepo 模拟单个已有本地 SKU，记录更新并支持商品级成本价重算。
+type costSyncSKURepo struct {
+	mappingcontract.AvailabilitySKURepository
+	sku     *productdomain.ProductSKU
+	updates []*productdomain.ProductSKU
+}
+
+func (r *costSyncSKURepo) GetByID(_ uint) (*productdomain.ProductSKU, error) {
+	return r.sku, nil
+}
+
+func (r *costSyncSKURepo) UpdateSyncFields(item *productdomain.ProductSKU, fields productcontract.SKUSyncFields) error {
+	if fields.Price || !fields.Cost {
+		return errors.New("manual price sync must only write cost")
+	}
+	*r.sku = *item
+	copied := *item
+	r.updates = append(r.updates, &copied)
+	return nil
+}
+
+func (r *costSyncSKURepo) ListByProduct(_ uint, onlyActive bool) ([]productdomain.ProductSKU, error) {
+	if onlyActive && !r.sku.IsActive {
+		return nil, nil
+	}
+	return []productdomain.ProductSKU{*r.sku}, nil
+}
+
+// recordingProductRepo 记录商品更新，供断言商品级成本价重算。
+type recordingProductRepo struct {
+	mappingcontract.ProductRepository
+	product *productdomain.Product
+}
+
+func (r *recordingProductRepo) GetByID(_ string) (*productdomain.Product, error) {
+	return r.product, nil
+}
+
+func (r *recordingProductRepo) QuickUpdate(_ string, fields map[string]interface{}) error {
+	if _, ok := fields["price_amount"]; ok {
+		return errors.New("unexpected price write")
+	}
+	if cost, ok := fields["cost_price_amount"].(money.Amount); ok {
+		r.product.CostPriceAmount = cost
+	}
+	return nil
+}
+
+// 关闭自动改价时，上游调价仍必须同步本地 SKU 成本价和商品成本价，本地售价保持不变。
+func TestSyncProductUpdatesCostPriceWhenAutoSyncDisabled(t *testing.T) {
+	conn := &siteconnectiondomain.Connection{
+		ID:                 1,
+		ExchangeRate:       decimal.NewFromInt(7),
+		PriceMarkupPercent: decimal.NewFromInt(20),
+		AutoSyncPrice:      false,
+		PriceRoundingMode:  "none",
+	}
+	mapping := &mappingdomain.Mapping{ID: 1, ConnectionID: 1, LocalProductID: 10, UpstreamProductID: 20}
+	adapter := &parentCategoryAdapter{product: &upstream.UpstreamProduct{
+		ID:          20,
+		CategoryID:  2,
+		IsActive:    true,
+		PriceAmount: "10",
+		SKUs:        []upstream.UpstreamSKU{{ID: 99, SKUCode: "A", PriceAmount: "10", IsActive: true}},
+	}}
+	skus := &costSyncSKURepo{sku: &productdomain.ProductSKU{
+		ID:              1,
+		ProductID:       10,
+		SKUCode:         "A",
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:        true,
+	}}
+	products := &recordingProductRepo{product: &productdomain.Product{
+		ID:              10,
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+	}}
+	svc := &Service{
+		mappings:    staticMappingRepo{mapping: mapping},
+		connections: staticConnectionProvider{conn: conn, adapter: adapter},
+		products:    products,
+		skus:        skus,
+		skuMappings: &staticSKUMappingRepo{mappings: []mappingdomain.SKUMapping{
+			{ID: 5, ProductMappingID: 1, LocalSKUID: 1, UpstreamSKUID: 99, UpstreamIsActive: true},
+		}},
+	}
+
+	bindFakeAvailabilityTransaction(svc)
+	if err := svc.SyncProduct(1); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if len(skus.updates) != 1 {
+		t.Fatalf("expected 1 sku update, got %d", len(skus.updates))
+	}
+	if got := skus.updates[0].CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("sku cost price = %s, want 70.00 (10 × 7)", got)
+	}
+	if got := skus.updates[0].PriceAmount.String(); got != "100.00" {
+		t.Fatalf("sku sale price must stay 100.00 when auto sync is off, got %s", got)
+	}
+	if got := products.product.CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("product cost price = %s, want 70.00", got)
+	}
+	if got := products.product.PriceAmount.String(); got != "100.00" {
+		t.Fatalf("product sale price must stay 100.00 when auto sync is off, got %s", got)
+	}
+}
+
+// 批量同步路径（syncProductFromData）关闭自动改价时同样只同步成本价。
+func TestSyncProductFromDataUpdatesCostPriceWhenAutoSyncDisabled(t *testing.T) {
+	conn := &siteconnectiondomain.Connection{
+		ID:                 1,
+		ExchangeRate:       decimal.NewFromInt(7),
+		PriceMarkupPercent: decimal.NewFromInt(20),
+		AutoSyncPrice:      false,
+		PriceRoundingMode:  "none",
+	}
+	mapping := &mappingdomain.Mapping{ID: 1, ConnectionID: 1, LocalProductID: 10, UpstreamProductID: 20}
+	upProduct := &upstream.UpstreamProduct{
+		ID:          20,
+		CategoryID:  1,
+		IsActive:    true,
+		PriceAmount: "10",
+		SKUs:        []upstream.UpstreamSKU{{ID: 99, SKUCode: "A", PriceAmount: "10", IsActive: true}},
+	}
+	skus := &costSyncSKURepo{sku: &productdomain.ProductSKU{
+		ID:              1,
+		ProductID:       10,
+		SKUCode:         "A",
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:        true,
+	}}
+	products := &recordingProductRepo{product: &productdomain.Product{
+		ID:              10,
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+	}}
+	svc := &Service{
+		mappings: staticMappingRepo{mapping: mapping},
+		products: products,
+		skus:     skus,
+		skuMappings: &staticSKUMappingRepo{mappings: []mappingdomain.SKUMapping{
+			{ID: 5, ProductMappingID: 1, LocalSKUID: 1, UpstreamSKUID: 99, UpstreamIsActive: true},
+		}},
+	}
+
+	now := time.Now()
+	bindFakeAvailabilityTransaction(svc)
+	if err := svc.syncProductFromData(mapping, conn, upProduct, &now, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(skus.updates) != 1 {
+		t.Fatalf("expected 1 sku update, got %d", len(skus.updates))
+	}
+	if got := skus.updates[0].CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("sku cost price = %s, want 70.00 (10 × 7)", got)
+	}
+	if got := skus.updates[0].PriceAmount.String(); got != "100.00" {
+		t.Fatalf("sku sale price must stay 100.00 when auto sync is off, got %s", got)
+	}
+	if got := products.product.CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("product cost price = %s, want 70.00", got)
+	}
+	if got := products.product.PriceAmount.String(); got != "100.00" {
+		t.Fatalf("product sale price must stay 100.00 when auto sync is off, got %s", got)
+	}
+}
+
+// 分类树不可用（markupReady=false）时，上游调价仍同步成本价，但本地售价保持不变。
+func TestSyncProductUpdatesCostPriceWhenCategoryTreeUnavailable(t *testing.T) {
+	conn := &siteconnectiondomain.Connection{
+		ID:                 1,
+		ExchangeRate:       decimal.NewFromInt(7),
+		PriceMarkupPercent: decimal.NewFromInt(20),
+		CategoryMarkups:    jsonmap.JSON{"1": float64(50)},
+		AutoSyncPrice:      true,
+		PriceRoundingMode:  "none",
+	}
+	mapping := &mappingdomain.Mapping{ID: 1, ConnectionID: 1, LocalProductID: 10, UpstreamProductID: 20}
+	adapter := failingCategoryAdapter{product: &upstream.UpstreamProduct{
+		ID:          20,
+		CategoryID:  2,
+		IsActive:    true,
+		PriceAmount: "10",
+		SKUs:        []upstream.UpstreamSKU{{ID: 99, SKUCode: "A", PriceAmount: "10", IsActive: true}},
+	}}
+	skus := &costSyncSKURepo{sku: &productdomain.ProductSKU{
+		ID:              1,
+		ProductID:       10,
+		SKUCode:         "A",
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:        true,
+	}}
+	products := &recordingProductRepo{product: &productdomain.Product{
+		ID:              10,
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+	}}
+	svc := &Service{
+		mappings:    staticMappingRepo{mapping: mapping},
+		connections: staticConnectionProvider{conn: conn, adapter: adapter},
+		products:    products,
+		skus:        skus,
+		skuMappings: &staticSKUMappingRepo{mappings: []mappingdomain.SKUMapping{
+			{ID: 5, ProductMappingID: 1, LocalSKUID: 1, UpstreamSKUID: 99, UpstreamIsActive: true},
+		}},
+	}
+
+	bindFakeAvailabilityTransaction(svc)
+	if err := svc.SyncProduct(1); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if len(skus.updates) != 1 {
+		t.Fatalf("expected 1 sku update, got %d", len(skus.updates))
+	}
+	if got := skus.updates[0].CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("sku cost price = %s, want 70.00 (10 × 7)", got)
+	}
+	if got := skus.updates[0].PriceAmount.String(); got != "100.00" {
+		t.Fatalf("sku sale price must stay 100.00 when category tree is unavailable, got %s", got)
+	}
+	if got := products.product.CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("product cost price = %s, want 70.00", got)
+	}
+	if got := products.product.PriceAmount.String(); got != "100.00" {
+		t.Fatalf("product sale price must stay 100.00 when category tree is unavailable, got %s", got)
+	}
+}
+
+// 批量同步路径在 applyPrice=false 时仍同步成本价；即使开启自动改价也不改本地售价。
+func TestSyncProductFromDataUpdatesCostPriceWhenPriceApplyDisabled(t *testing.T) {
+	conn := &siteconnectiondomain.Connection{
+		ID:                 1,
+		ExchangeRate:       decimal.NewFromInt(7),
+		PriceMarkupPercent: decimal.NewFromInt(20),
+		AutoSyncPrice:      true,
+		PriceRoundingMode:  "none",
+	}
+	mapping := &mappingdomain.Mapping{ID: 1, ConnectionID: 1, LocalProductID: 10, UpstreamProductID: 20}
+	upProduct := &upstream.UpstreamProduct{
+		ID:          20,
+		CategoryID:  1,
+		IsActive:    true,
+		PriceAmount: "10",
+		SKUs:        []upstream.UpstreamSKU{{ID: 99, SKUCode: "A", PriceAmount: "10", IsActive: true}},
+	}
+	skus := &costSyncSKURepo{sku: &productdomain.ProductSKU{
+		ID:              1,
+		ProductID:       10,
+		SKUCode:         "A",
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:        true,
+	}}
+	products := &recordingProductRepo{product: &productdomain.Product{
+		ID:              10,
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount: money.FromDecimal(decimal.NewFromInt(50)),
+	}}
+	svc := &Service{
+		mappings: staticMappingRepo{mapping: mapping},
+		products: products,
+		skus:     skus,
+		skuMappings: &staticSKUMappingRepo{mappings: []mappingdomain.SKUMapping{
+			{ID: 5, ProductMappingID: 1, LocalSKUID: 1, UpstreamSKUID: 99, UpstreamIsActive: true},
+		}},
+	}
+
+	now := time.Now()
+	bindFakeAvailabilityTransaction(svc)
+	if err := svc.syncProductFromData(mapping, conn, upProduct, &now, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(skus.updates) != 1 {
+		t.Fatalf("expected 1 sku update, got %d", len(skus.updates))
+	}
+	if got := skus.updates[0].CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("sku cost price = %s, want 70.00 (10 × 7)", got)
+	}
+	if got := skus.updates[0].PriceAmount.String(); got != "100.00" {
+		t.Fatalf("sku sale price must stay 100.00 when applyPrice is false, got %s", got)
+	}
+	if got := products.product.CostPriceAmount.String(); got != "70.00" {
+		t.Fatalf("product cost price = %s, want 70.00", got)
+	}
+	if got := products.product.PriceAmount.String(); got != "100.00" {
+		t.Fatalf("product sale price must stay 100.00 when applyPrice is false, got %s", got)
 	}
 }

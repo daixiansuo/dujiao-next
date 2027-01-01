@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
 	"github.com/dujiao-next/internal/constants"
@@ -186,7 +187,7 @@ func TestSKUSyncFieldsPreserveStopAndOptionalPrice(t *testing.T) {
 			item.SpecValuesJSON = jsonmap.JSON{"version": "new"}
 			item.PriceAmount = money.FromDecimal(decimal.NewFromInt(20))
 			item.CostPriceAmount = money.FromDecimal(decimal.NewFromInt(8))
-			if err := store.UpdateSyncFields(item, applyPrice); err != nil {
+			if err := store.UpdateSyncFields(item, productcontract.SKUSyncFields{Specification: true, Price: applyPrice, Cost: applyPrice}); err != nil {
 				t.Fatal(err)
 			}
 			got, err := store.GetByID(item.ID)
@@ -256,5 +257,26 @@ func TestSKUUpdatePricesRejectsMissingAndSoftDeletedRows(t *testing.T) {
 	}
 	if got.DeletedAt == nil || got.PriceAmount.String() != "10.00" || got.CostPriceAmount.String() != "5.00" {
 		t.Fatalf("soft-deleted prices changed: %+v", got)
+	}
+}
+
+func TestSKUSyncCostOnlyKeepsConcurrentChanges(t *testing.T) {
+	store, db := setupSKUStoreTest(t)
+	item := &productdomain.ProductSKU{ProductID: 1, SKUCode: "SYNC_COST", IsActive: true}
+	if err := store.Create(item); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(item).Updates(map[string]interface{}{"price_amount": 17, "spec_values_json": jsonmap.JSON{"edition": "new"}, "is_active": false}).Error; err != nil {
+		t.Fatal(err)
+	}
+	item.SpecValuesJSON = jsonmap.JSON{"edition": "old"}
+	item.PriceAmount = money.FromDecimal(decimal.NewFromInt(11))
+	item.CostPriceAmount = money.FromDecimal(decimal.NewFromInt(8))
+	if err := store.UpdateSyncFields(item, productcontract.SKUSyncFields{Cost: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetByID(item.ID)
+	if err != nil || got == nil || got.IsActive || got.PriceAmount.String() != "17.00" || got.CostPriceAmount.String() != "8.00" || got.SpecValuesJSON["edition"] != "new" {
+		t.Fatalf("cost sync overwrote local changes: %+v %v", got, err)
 	}
 }

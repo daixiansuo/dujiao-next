@@ -17,6 +17,7 @@ import (
 
 	siteconnectiondomain "github.com/dujiao-next/internal/modules/siteconnection/domain"
 
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
 	"github.com/dujiao-next/internal/cache"
@@ -51,7 +52,7 @@ func (s *Service) SyncProduct(mappingID uint) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	observedAt := time.Now()
+	observedAt := time.Now().UTC()
 	product, err := adapter.GetProduct(ctx, mapping.UpstreamProductID)
 	if err != nil {
 		if errors.Is(err, upstream.ErrUpstreamProductDeleted) {
@@ -72,10 +73,10 @@ func (s *Service) SyncProduct(mappingID uint) error {
 	return s.syncProductFromData(mapping, conn, product, &observedAt, parents, ready)
 }
 
-func (s *Service) syncUpstreamWholesalePrices(mapping *mappingdomain.Mapping, localProductID uint, conn *siteconnectiondomain.Connection, upProduct *upstream.UpstreamProduct, markupPercent decimal.Decimal) error {
-	if s == nil || mapping == nil || conn == nil || upProduct == nil || localProductID == 0 || len(upProduct.WholesalePrices) == 0 {
-		return nil
-	}
+var errIncompleteWholesale = errors.New("incomplete upstream wholesale prices")
+
+func (s *Service) collectWholesalePrices(mapping *mappingdomain.Mapping, local *productdomain.Product, conn *siteconnectiondomain.Connection, upProduct *upstream.UpstreamProduct, markupPercent decimal.Decimal, fields map[string]interface{}) error {
+	localProductID := local.ID
 	localSKUs, err := s.skus.ListByProduct(localProductID, false)
 	if err != nil {
 		return err
@@ -84,31 +85,36 @@ func (s *Service) syncUpstreamWholesalePrices(mapping *mappingdomain.Mapping, lo
 	if err != nil {
 		return err
 	}
-	wholesalePrices := convertUpstreamWholesalePrices(upProduct.WholesalePrices, conn.ExchangeRate, markupPercent, conn.PriceMarkupAmount.Decimal, conn.PriceMarkupMode, conn.PriceRoundingMode, buildUpstreamWholesaleSKUIndex(localSKUs, upProduct.SKUs, skuMappings))
-	if len(wholesalePrices) == 0 {
-		logger.Warnw("sync_upstream_wholesale_prices_empty_after_convert",
+	// 日常同步要求明确的映射，不能把未知的上游 ID 回退到恰好同名的本地 SKU。
+	index := buildUpstreamWholesaleSKUIndex(localSKUs, nil, skuMappings)
+	counts := make(map[uint]int, len(skuMappings))
+	for _, row := range skuMappings {
+		counts[row.UpstreamSKUID]++
+	}
+	for _, tier := range upProduct.WholesalePrices {
+		if tier.SKUID != 0 && (counts[tier.SKUID] != 1 || index.byUpstreamID[tier.SKUID].ID == 0) {
+			return fmt.Errorf("%w: unknown or ambiguous SKU %d", errIncompleteWholesale, tier.SKUID)
+		}
+		if code := strings.ToLower(strings.TrimSpace(tier.SKUCode)); code != "" && index.byCode[code].ID == 0 {
+			return fmt.Errorf("%w: unknown SKU code", errIncompleteWholesale)
+		}
+	}
+	wholesalePrices := convertUpstreamWholesalePrices(upProduct.WholesalePrices, conn.ExchangeRate, markupPercent, conn.PriceMarkupAmount.Decimal, conn.PriceMarkupMode, conn.PriceRoundingMode, index)
+	if len(wholesalePrices) != len(upProduct.WholesalePrices) {
+		logger.Warnw("sync_upstream_wholesale_prices_incomplete",
 			"mapping_id", mapping.ID,
 			"connection_id", mapping.ConnectionID,
 			"upstream_product_id", mapping.UpstreamProductID,
 			"local_product_id", localProductID,
 			"upstream_tier_count", len(upProduct.WholesalePrices),
+			"converted_tier_count", len(wholesalePrices),
 		)
-		return nil
+		return errIncompleteWholesale
 	}
-	local, err := s.products.GetByID(strconv.FormatUint(uint64(localProductID), 10))
-	if err != nil {
-		return err
+	if !syncJSONEqual(local.WholesalePrices, wholesalePrices) {
+		fields["wholesale_prices"] = wholesalePrices
 	}
-	if local == nil {
-		return mappingcontract.ErrMappingNotFound
-	}
-	if syncJSONEqual(local.WholesalePrices, wholesalePrices) {
-		return nil
-	}
-	return s.products.QuickUpdate(
-		strconv.FormatUint(uint64(localProductID), 10),
-		map[string]interface{}{"wholesale_prices": wholesalePrices},
-	)
+	return nil
 }
 
 // markUpstreamUnavailable 原子下架商品和规格、清零缓存；保留映射开关以继续发现恢复。
@@ -116,10 +122,9 @@ func (s *Service) markUpstreamUnavailable(mapping *mappingdomain.Mapping, status
 	if mapping == nil {
 		return mappingcontract.ErrMappingNotFound
 	}
-	if err := s.persistAvailability(mapping.ID, &upstream.UpstreamProduct{ID: mapping.UpstreamProductID}, status, observedAt); err != nil {
+	if err := s.persistAvailability(mapping, &upstream.UpstreamProduct{ID: mapping.UpstreamProductID}, status, observedAt); err != nil {
 		return err
 	}
-	mapping.UpstreamStatus, mapping.LastSyncedAt = status, &observedAt
 	logger.Infow("upstream_product_unavailable", "mapping_id", mapping.ID,
 		"connection_id", mapping.ConnectionID, "upstream_product_id", mapping.UpstreamProductID,
 		"local_product_id", mapping.LocalProductID, "status", status)
@@ -235,63 +240,60 @@ func (s *Service) SyncConnectionStock(connectionID uint, connMappings []mappingd
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	products := make(map[uint]upstream.UpstreamProduct)
-	complete, includesInactive, expectedTotal := false, false, 0
+	// 库存只扫描未过滤的全站目录。分页漂移时不消费异常页，也不做缺失推断。
+	scan := catalogScan{size: pageSize, includeInactive: true, maxPages: maxPages}
 	var failures []error
 	updated, missing, inactive, deleted, skipped, failed := 0, 0, 0, 0, 0, 0
+	// 记录持续缺席的停售商品，按站点判断是否需要额外详情复核，避免每轮逐条重查。
+	var missingStopped int
+	var oldestStoppedSeconds int64
 	logger.Infow("sync_connection_stock_started", "connection_id", connectionID, "mappings", len(connMappings))
-	for page := 1; page <= maxPages; page++ {
+	for !scan.complete {
 		pageCtx, pageCancel := context.WithTimeout(ctx, 2*time.Minute)
-		result, listErr := adapter.ListProducts(pageCtx, upstream.ListProductsOpts{Page: page, PageSize: pageSize, IncludeInactive: true})
+		items, listErr := scan.next(pageCtx, adapter)
 		pageCancel()
 		if listErr != nil {
-			failures = append(failures, fmt.Errorf("list page %d: %w", page, listErr))
+			failures = append(failures, fmt.Errorf("list page %d: %w", scan.page+1, listErr))
 			break
 		}
-		if result == nil {
-			failures = append(failures, upstream.ErrUpstreamInvalidResponse)
+		if scan.invalid {
+			failures = append(failures, fmt.Errorf("%w: stock scan %s", upstream.ErrUpstreamInvalidResponse, scan.reason))
 			break
 		}
-		if page == 1 {
-			expectedTotal, includesInactive = result.Total, result.IncludesInactive
-		}
-		// total 变化、回声页错位、重复页都不能形成完整快照；旧上游可省略回声。
-		if result.Total != expectedTotal || result.Total < 0 || (result.Page > 0 && result.Page != page) {
-			failures = append(failures, fmt.Errorf("inconsistent pagination on page %d", page))
-			break
-		}
-		before := len(products)
-		for _, product := range result.Items {
+		for _, product := range items {
 			products[product.ID] = product
-		}
-		if len(products) == expectedTotal {
-			complete = true
-			break
-		}
-		if len(products) > expectedTotal || len(products) == before {
-			failures = append(failures, fmt.Errorf("truncated or repeated pagination on page %d", page))
-			break
-		}
-		if page == maxPages {
-			failures = append(failures, fmt.Errorf("sync max pages reached: fetched %d of %d", len(products), expectedTotal))
 		}
 	}
 	parents, priceReady := s.upstreamCategoryParents(ctx, adapter, conn)
 	for i := range connMappings {
 		mapping := &connMappings[i]
+		if mapping.ConnectionID != connectionID {
+			failed++
+			failures = append(failures, fmt.Errorf("mapping %d: %w", mapping.ID, mappingcontract.ErrMappingNotFound))
+			continue
+		}
 		if !mapping.IsActive {
 			skipped++
 			continue
 		}
 		product, exists := products[mapping.UpstreamProductID]
-		observedAt := started
+		observedAt := started.UTC()
 		if !exists {
 			missing++
-			if !complete || mapping.UpstreamStatus == mappingdomain.UpstreamStatusInactive || mapping.UpstreamStatus == mappingdomain.UpstreamStatusDeleted {
+			if !scan.complete {
+				skipped++
+				continue
+			}
+			if mapping.UpstreamStatus == mappingdomain.UpstreamStatusInactive || mapping.UpstreamStatus == mappingdomain.UpstreamStatusDeleted {
+				missingStopped++
+				if mapping.LastSyncedAt != nil {
+					oldestStoppedSeconds = max(oldestStoppedSeconds, int64(started.Sub(*mapping.LastSyncedAt).Seconds()))
+				}
 				skipped++
 				continue
 			}
 			// 已停售且仍缺失不重复请求。仍在售的缺失商品逐个详情复核，沿用适配器节流。
-			observedAt = time.Now()
+			observedAt = time.Now().UTC()
 			detailCtx, detailCancel := context.WithTimeout(ctx, 30*time.Second)
 			detail, detailErr := adapter.GetProduct(detailCtx, mapping.UpstreamProductID)
 			detailCancel()
@@ -344,31 +346,118 @@ func (s *Service) SyncConnectionStock(connectionID uint, connMappings []mappingd
 		}
 	}
 	logger.Infow("sync_connection_stock_done", "connection_id", connectionID, "mappings", len(connMappings),
-		"upstream_fetched", len(products), "includes_inactive", includesInactive, "fetch_complete", complete,
+		"upstream_fetched", len(products), "includes_inactive", scan.includesInactive, "fetch_complete", scan.complete,
+		"stopped_missing", missingStopped, "stopped_missing_oldest_check_seconds", oldestStoppedSeconds,
 		"updated", updated, "missing", missing, "inactive", inactive, "deleted", deleted, "skipped", skipped,
 		"failed", failed, "errors", len(failures), "duration_ms", time.Since(started).Milliseconds())
 	return errors.Join(failures...)
 }
 
+// nil 表示该字段没有可信的更新值，合法的零价仍然写入。
+type skuSyncPrices struct {
+	source, cost, sale *money.Amount
+}
+
+func prepareSyncPrices(mappingID uint, skus []upstream.UpstreamSKU, conn *siteconnectiondomain.Connection, markup decimal.Decimal, applyPrice bool) map[uint]skuSyncPrices {
+	quotes := make(map[uint]skuSyncPrices, len(skus))
+	for _, sku := range skus {
+		price, err := decimal.NewFromString(sku.PriceAmount)
+		if err != nil || price.IsNegative() {
+			logger.Warnw("sync_sku_price_invalid", "mapping_id", mappingID, "upstream_sku_id", sku.ID)
+			continue
+		}
+		source := money.FromDecimal(price)
+		quote := skuSyncPrices{source: &source}
+		if conn.ExchangeRate.IsPositive() {
+			cost := money.FromDecimal(convertCurrency(price, conn.ExchangeRate))
+			quote.cost = &cost
+			if applyPrice {
+				sale := money.FromDecimal(CalculateLocalPrice(price, conn.ExchangeRate, markup, conn.PriceMarkupAmount.Decimal, conn.PriceMarkupMode, conn.PriceRoundingMode))
+				quote.sale = &sale
+			}
+		}
+		quotes[sku.ID] = quote
+	}
+	return quotes
+}
+
+// syncMappedSKU 返回价格是否可用于复售、规格是否有变化。写入失败必须由上层回滚整个定价事务。
+func syncMappedSKU(repos mappingcontract.AvailabilityRepositories, localProductID uint, row mappingdomain.SKUMapping, sku upstream.UpstreamSKU, prices skuSyncPrices, autoPrice bool) (ready, changed bool, err error) {
+	local, err := repos.SKUs.GetByID(row.LocalSKUID)
+	if err != nil {
+		return false, false, err
+	}
+	if local == nil || local.ProductID != localProductID {
+		return false, false, fmt.Errorf("local sku %d missing or mismatched", row.LocalSKUID)
+	}
+	fields := productcontract.SKUSyncFields{
+		Specification: (len(local.SpecValuesJSON) > 0 || len(sku.SpecValues) > 0) && !syncJSONEqual(local.SpecValuesJSON, sku.SpecValues),
+	}
+	local.SpecValuesJSON = sku.SpecValues
+	if prices.source != nil && !row.UpstreamPrice.Equal(prices.source.Decimal) {
+		if err := repos.SKUMappings.UpdatePrice(row.ID, *prices.source); err != nil {
+			return false, false, err
+		}
+	}
+	if prices.cost != nil && !local.CostPriceAmount.Equal(prices.cost.Decimal) {
+		local.CostPriceAmount = *prices.cost
+		fields.Cost = true
+	}
+	if autoPrice && prices.sale != nil && !local.PriceAmount.Equal(prices.sale.Decimal) {
+		local.PriceAmount = *prices.sale
+		fields.Price = true
+	}
+	changed = fields != (productcontract.SKUSyncFields{})
+	if changed {
+		if err := repos.SKUs.UpdateSyncFields(local, fields); err != nil {
+			return false, false, err
+		}
+		if (fields.Price || fields.Cost) && local.PriceAmount.LessThan(local.CostPriceAmount.Decimal) {
+			logger.Warnw("sync_sku_below_cost", "mapping_id", row.ProductMappingID, "local_sku_id", local.ID, "price", local.PriceAmount.String(), "cost", local.CostPriceAmount.String())
+		}
+	}
+	if autoPrice {
+		return prices.sale != nil, changed, nil
+	}
+	return !local.PriceAmount.IsNegative(), changed, nil
+}
+
 // syncProductFromData 先保存停售，再将复售、规格与价格在同一事务提交。
 // 元数据写入失败不能撤销已确认的停售，也不能提前释放待复售的旧价格。
 func (s *Service) syncProductFromData(mapping *mappingdomain.Mapping, conn *siteconnectiondomain.Connection, product *upstream.UpstreamProduct, observedAt *time.Time, parents map[uint]uint, applyPrice bool) error {
-	if product == nil || product.ID != mapping.UpstreamProductID {
+	if product == nil || product.ID != mapping.UpstreamProductID || conn.ID != mapping.ConnectionID {
 		return upstream.ErrUpstreamInvalidResponse
 	}
+	// PostgreSQL 时间戳精度为微秒，两个事务必须使用同一可精确落库的时间，
+	// 避免第一笔写入向上舍入后，第二笔将自己的快照误判为过期。
+	at := observedAt.UTC().Truncate(time.Microsecond)
 	status := mappingdomain.UpstreamStatusActive
 	if !product.IsActive {
 		status = mappingdomain.UpstreamStatusInactive
 	}
-	if err := s.persistAvailability(mapping.ID, product, status, *observedAt); err != nil {
+	if err := s.persistAvailability(mapping, product, status, at); err != nil {
 		return err
 	}
 	if !product.IsActive {
 		return nil
 	}
-	applyPrice = applyPrice && supportedPriceMarkupMode(conn)
+	validRate := conn.ExchangeRate.IsPositive()
+	if !validRate {
+		logger.Warnw("sync_exchange_rate_invalid", "connection_id", conn.ID, "mapping_id", mapping.ID)
+	}
+	if applyPrice && !categoryPricingReady(conn, product.CategoryID, parents) {
+		applyPrice = false
+		logger.Warnw("sync_category_path_incomplete", "mapping_id", mapping.ID, "category_id", product.CategoryID)
+	}
+	applyPrice = validRate && applyPrice && supportedPriceMarkupMode(conn)
+	updateSalePrice := conn.AutoSyncPrice && applyPrice
 	markup := ResolveCategoryMarkup(conn.PriceMarkupPercent, conn.CategoryMarkups, product.CategoryID, parents)
-	err := s.persistAvailabilityAndSync(mapping.ID, product, status, *observedAt, true, func(repos mappingcontract.AvailabilityRepositories, fresh *mappingdomain.Mapping) error {
+	prices := prepareSyncPrices(mapping.ID, product.SKUs, conn, markup, applyPrice)
+	// 第一阶段已落库明确的停售。第二阶段只允许定价完整的规格复售，
+	// 待定价属于业务结果，提交其他规格及有效成本后再向调用方报告。
+	recoverable := make(map[uint]bool)
+	var pending []error
+	err := s.persistAvailabilityAndSync(mapping, product, status, at, recoverable, func(repos mappingcontract.AvailabilityRepositories, fresh *mappingdomain.Mapping) error {
 		local, err := repos.Products.GetByID(strconv.FormatUint(uint64(fresh.LocalProductID), 10))
 		if err != nil {
 			return err
@@ -376,89 +465,65 @@ func (s *Service) syncProductFromData(mapping *mappingdomain.Mapping, conn *site
 		if local == nil {
 			return mappingcontract.ErrMappingNotFound
 		}
+		fields := map[string]interface{}{}
+		skuChanged := false
 		if product.ManualFormSchema != nil && !syncJSONEqual(local.ManualFormSchemaJSON, product.ManualFormSchema) {
-			if err := repos.Products.QuickUpdate(strconv.FormatUint(uint64(local.ID), 10), map[string]interface{}{"manual_form_schema_json": product.ManualFormSchema}); err != nil {
-				return err
-			}
+			fields["manual_form_schema_json"] = product.ManualFormSchema
 		}
 		rows, err := repos.SKUMappings.ListByProductMapping(fresh.ID)
 		if err != nil {
 			return err
 		}
-		byID := make(map[uint]mappingdomain.SKUMapping, len(rows))
+		// 同一个上游规格可对应多个本地 SKU，逐一计算和检查复售条件。
+		byID := make(map[uint][]mappingdomain.SKUMapping, len(rows))
 		for _, row := range rows {
-			byID[row.UpstreamSKUID] = row
+			byID[row.UpstreamSKUID] = append(byID[row.UpstreamSKUID], row)
 		}
 		for _, sku := range product.SKUs {
-			price, priceErr := decimal.NewFromString(sku.PriceAmount)
-			validPrice := priceErr == nil && !price.IsNegative()
-			if !validPrice {
-				logger.Warnw("sync_sku_price_invalid", "mapping_id", fresh.ID, "upstream_sku_id", sku.ID)
-			}
-			if row, exists := byID[sku.ID]; exists {
-				// 已停售规格恢复前，自动定价必须有完整规则和有效上游价格。
-				if conn.AutoSyncPrice && sku.IsActive &&
-					(!mappingcontract.IsUpstreamProductActive(fresh.UpstreamStatus) || !row.UpstreamIsActive) &&
-					(!applyPrice || !validPrice) {
-					return fmt.Errorf("%w: cannot restore SKU %d before pricing is ready", mappingcontract.ErrUpstreamCheckFailed, row.LocalSKUID)
-				}
-				localSKU, err := repos.SKUs.GetByID(row.LocalSKUID)
-				if err != nil {
-					return err
-				}
-				if localSKU == nil {
-					return fmt.Errorf("local sku %d missing", row.LocalSKUID)
-				}
-				changed := !(len(localSKU.SpecValuesJSON) == 0 && len(sku.SpecValues) == 0) && !syncJSONEqual(localSKU.SpecValuesJSON, sku.SpecValues)
-				localSKU.SpecValuesJSON = sku.SpecValues
-				if validPrice {
-					if !row.UpstreamPrice.Equal(price.Round(2)) {
-						if err := repos.SKUMappings.UpdatePrice(row.ID, money.FromDecimal(price.Round(2))); err != nil {
-							return err
-						}
-					}
-					if conn.AutoSyncPrice && applyPrice {
-						nextPrice := money.FromDecimal(CalculateLocalPrice(price, conn.ExchangeRate, markup, conn.PriceMarkupAmount.Decimal, conn.PriceMarkupMode, conn.PriceRoundingMode).Round(2))
-						nextCost := money.FromDecimal(convertCurrency(price, conn.ExchangeRate).Round(2))
-						changed = changed || !localSKU.PriceAmount.Equal(nextPrice.Decimal) || !localSKU.CostPriceAmount.Equal(nextCost.Decimal)
-						localSKU.PriceAmount, localSKU.CostPriceAmount = nextPrice, nextCost
-					}
-				}
-				if changed {
-					if err := repos.SKUs.UpdateSyncFields(localSKU, validPrice && conn.AutoSyncPrice && applyPrice); err != nil {
+			quote := prices[sku.ID]
+			if mapped := byID[sku.ID]; len(mapped) > 0 {
+				for _, row := range mapped {
+					ready, changed, err := syncMappedSKU(repos, local.ID, row, sku, quote, conn.AutoSyncPrice)
+					if err != nil {
 						return err
+					}
+					skuChanged = skuChanged || changed
+					if !sku.IsActive || row.UpstreamIsActive {
+						continue
+					}
+					if ready {
+						recoverable[row.LocalSKUID] = true
+					} else {
+						pending = append(pending, fmt.Errorf("%w: SKU %d awaiting pricing", mappingcontract.ErrUpstreamCheckFailed, row.LocalSKUID))
 					}
 				}
 				continue
 			}
-			if !validPrice || !applyPrice {
+			// 新规格首次定价与已有规格自动改价开关无关。
+			if quote.sale == nil {
 				continue
 			}
 			newSKU := productdomain.ProductSKU{ProductID: local.ID, SKUCode: sku.SKUCode, SpecValuesJSON: sku.SpecValues,
-				PriceAmount:     money.FromDecimal(CalculateLocalPrice(price, conn.ExchangeRate, markup, conn.PriceMarkupAmount.Decimal, conn.PriceMarkupMode, conn.PriceRoundingMode).Round(2)),
-				CostPriceAmount: money.FromDecimal(convertCurrency(price, conn.ExchangeRate).Round(2)),
-				IsActive:        local.IsActive && fresh.IsActive && sku.IsActive}
+				PriceAmount: *quote.sale, CostPriceAmount: *quote.cost, IsActive: local.IsActive && fresh.IsActive && sku.IsActive}
 			if err := createUpstreamSKU(repos.SKUs, &newSKU); err != nil {
 				return err
 			}
 			row := &mappingdomain.SKUMapping{ProductMappingID: fresh.ID, LocalSKUID: newSKU.ID, UpstreamSKUID: sku.ID,
-				UpstreamPrice: money.FromDecimal(price.Round(2)), UpstreamIsActive: sku.IsActive,
-				UpstreamStock: sku.StockQuantity, StockSyncedAt: observedAt}
+				UpstreamPrice: *quote.source, UpstreamIsActive: false,
+				UpstreamStock: 0, StockSyncedAt: &at}
 			if err := createUpstreamSKUMapping(repos.SKUMappings, row); err != nil {
 				return err
 			}
-		}
-		if conn.AutoSyncPrice && applyPrice {
-			skus, err := repos.SKUs.ListByProduct(local.ID, true)
-			if err != nil {
-				return err
+
+			skuChanged = true
+			if sku.IsActive {
+				recoverable[row.LocalSKUID] = true
 			}
-			previousPrice, previousCost := local.PriceAmount, local.CostPriceAmount
-			if setMinActiveSKUPrices(local, skus) &&
-				(!local.PriceAmount.Equal(previousPrice.Decimal) || !local.CostPriceAmount.Equal(previousCost.Decimal)) {
-				if err := repos.Products.QuickUpdate(strconv.FormatUint(uint64(local.ID), 10), map[string]interface{}{"price_amount": local.PriceAmount, "cost_price_amount": local.CostPriceAmount}); err != nil {
-					return err
-				}
+		}
+		bound := &Service{products: repos.Products, skus: repos.SKUs, skuMappings: repos.SKUMappings}
+		if validRate {
+			if err := bound.collectProductPrices(local, updateSalePrice, fields); err != nil {
+				return err
 			}
 		}
 		fulfillment := product.FulfillmentType
@@ -470,21 +535,25 @@ func (s *Service) syncProductFromData(mapping *mappingdomain.Mapping, conn *site
 				return err
 			}
 			// 对外展示的交付类型来自映射，变化也必须进入商品增量结果。
-			if err := repos.Products.QuickUpdate(strconv.FormatUint(uint64(local.ID), 10), map[string]interface{}{"updated_at": time.Now()}); err != nil {
-				return err
+			fields["updated_at"] = time.Now().UTC()
+		}
+		if updateSalePrice && len(product.WholesalePrices) > 0 {
+			if err := bound.collectWholesalePrices(fresh, local, conn, product, markup, fields); err != nil {
+				if !errors.Is(err, errIncompleteWholesale) {
+					return err
+				}
+				// 阶梯按整件商品替换，任何一项无法转换时保留原整套，暂缓本轮复售。
+				clear(recoverable)
+				pending = append(pending, fmt.Errorf("%w: %w", mappingcontract.ErrUpstreamCheckFailed, err))
 			}
 		}
-		if applyPrice && len(product.WholesalePrices) > 0 {
-			bound := &Service{products: repos.Products, skus: repos.SKUs, skuMappings: repos.SKUMappings}
-			return bound.syncUpstreamWholesalePrices(fresh, local.ID, conn, product, markup)
-		}
-		return nil
+		return bound.applyProductChanges(local.ID, fields, skuChanged)
 	})
 	if err != nil {
 		return err
 	}
-	mapping.UpstreamCategoryID, mapping.UpstreamStatus, mapping.LastSyncedAt = product.CategoryID, status, observedAt
-	return nil
+	mapping.UpstreamCategoryID = product.CategoryID
+	return errors.Join(pending...)
 }
 
 // 比较序列化结果，兼容数据库解码后的数字类型和 JSON 对象键顺序。
@@ -499,18 +568,28 @@ func syncJSONEqual(left, right interface{}) bool {
 
 // persistAvailability 原子更新库存及停售。at 是发请求前的采样时间，防止旧响应覆盖新拒绝。
 // 商品及规格的运营开关独立保存，上游恢复后由目录和交易读取最新映射。
-func (s *Service) persistAvailability(mappingID uint, product *upstream.UpstreamProduct, status string, at time.Time) error {
+func (s *Service) persistAvailability(expected *mappingdomain.Mapping, product *upstream.UpstreamProduct, status string, at time.Time) error {
 	// 单独核验只保留现有可售范围；复售必须经过完整的规格和价格同步。
-	return s.persistAvailabilityAndSync(mappingID, product, status, at, false, nil)
+	return s.persistAvailabilityAndSync(expected, product, status, at, nil, nil)
 }
 
-func (s *Service) persistAvailabilityAndSync(mappingID uint, product *upstream.UpstreamProduct, status string, at time.Time, allowRecovery bool, synchronize func(mappingcontract.AvailabilityRepositories, *mappingdomain.Mapping) error) error {
+func (s *Service) persistAvailabilityAndSync(expected *mappingdomain.Mapping, product *upstream.UpstreamProduct, status string, at time.Time, recoverable map[uint]bool, synchronize func(mappingcontract.AvailabilityRepositories, *mappingdomain.Mapping) error) error {
 	unit, ok := s.transactions.(mappingcontract.AvailabilityUnitOfWork)
 	if !ok {
 		return fmt.Errorf("availability transaction is required")
 	}
-	if product == nil {
+	if product == nil || product.ID != expected.UpstreamProductID {
 		return upstream.ErrUpstreamInvalidResponse
+	}
+	mappingID := expected.ID
+	byID := make(map[uint]upstream.UpstreamSKU, len(product.SKUs))
+	if product.IsActive {
+		for _, sku := range product.SKUs {
+			if _, exists := byID[sku.ID]; sku.ID == 0 || exists || sku.StockQuantity < -1 {
+				return upstream.ErrUpstreamInvalidResponse
+			}
+			byID[sku.ID] = sku
+		}
 	}
 	var priorStatus string
 	var persistedStatus string
@@ -520,7 +599,7 @@ func (s *Service) persistAvailabilityAndSync(mappingID uint, product *upstream.U
 		if err != nil {
 			return err
 		}
-		if mapping == nil {
+		if mapping == nil || mapping.LocalProductID != expected.LocalProductID || mapping.UpstreamProductID != expected.UpstreamProductID || mapping.ConnectionID != expected.ConnectionID {
 			return mappingcontract.ErrMappingNotFound
 		}
 		if mapping.LastSyncedAt != nil && mapping.LastSyncedAt.After(at) {
@@ -533,13 +612,16 @@ func (s *Service) persistAvailabilityAndSync(mappingID uint, product *upstream.U
 			}
 		}
 		nextStatus := status
-		if !allowRecovery && status == mappingdomain.UpstreamStatusActive && !mappingcontract.IsUpstreamProductActive(priorStatus) {
+		if len(recoverable) == 0 && status == mappingdomain.UpstreamStatusActive && !mappingcontract.IsUpstreamProductActive(priorStatus) {
 			nextStatus = priorStatus
 		}
 		persistedStatus = nextStatus
 		// 各入口统一先锁映射、再锁规格，避免 PostgreSQL 并发时形成反向锁等待。
-		if err := repos.Mappings.UpdateSyncState(mappingID, nextStatus, at); err != nil {
-			return err
+		// 初次核验已经记下本轮时间，第二阶段只写需要复售的映射。
+		if synchronize == nil || priorStatus != nextStatus {
+			if err := repos.Mappings.UpdateSyncState(mappingID, nextStatus, at); err != nil {
+				return err
+			}
 		}
 		local, err := repos.Products.GetByID(strconv.FormatUint(uint64(mapping.LocalProductID), 10))
 		if err != nil {
@@ -550,19 +632,18 @@ func (s *Service) persistAvailabilityAndSync(mappingID uint, product *upstream.U
 		}
 		available := mappingcontract.IsUpstreamProductActive(nextStatus) && product.IsActive
 		changed := priorStatus != nextStatus
-		byID := make(map[uint]upstream.UpstreamSKU, len(product.SKUs))
-		for _, sku := range product.SKUs {
-			byID[sku.ID] = sku
-		}
 		skuMappings, err := repos.SKUMappings.ListByProductMapping(mappingID)
 		if err != nil {
 			return err
 		}
 		for _, sm := range skuMappings {
 			sku, found := byID[sm.UpstreamSKUID]
-			active, stock := available && found && sku.IsActive && (allowRecovery || sm.UpstreamIsActive), 0
+			active, stock := available && found && sku.IsActive && (sm.UpstreamIsActive || recoverable[sm.LocalSKUID]), 0
 			if active {
 				stock = sku.StockQuantity
+			}
+			if synchronize != nil && sm.UpstreamIsActive == active && sm.UpstreamStock == stock {
+				continue
 			}
 			if sm.UpstreamIsActive != active {
 				changedSKUs++
@@ -574,13 +655,17 @@ func (s *Service) persistAvailabilityAndSync(mappingID uint, product *upstream.U
 		}
 		if changed {
 			// 下游按商品更新时间拉取变更，只在状态或库存实际变化时推进。
-			return repos.Products.QuickUpdate(strconv.FormatUint(uint64(local.ID), 10), map[string]interface{}{"updated_at": time.Now()})
+			return repos.Products.QuickUpdate(strconv.FormatUint(uint64(local.ID), 10), map[string]interface{}{"updated_at": time.Now().UTC()})
 		}
 		return nil
 	})
 	if err != nil {
 		logger.Warnw("upstream_availability_write_failed", "mapping_id", mappingID, "status", status, "error", err)
-	} else if priorStatus != persistedStatus || changedSKUs > 0 {
+	} else {
+		expected.UpstreamStatus, expected.LastSyncedAt = persistedStatus, &at
+		if priorStatus == persistedStatus && changedSKUs == 0 {
+			return nil
+		}
 		logger.Infow("upstream_availability_changed", "mapping_id", mappingID,
 			"upstream_product_id", product.ID, "previous_status", priorStatus, "status", persistedStatus,
 			"changed_skus", changedSKUs, "observed_at", at)
@@ -699,7 +784,7 @@ func (s *Service) CheckUpstreamPurchasable(ctx context.Context, items []mappingc
 		cached := products[key]
 		product, at := cached.product, cached.at
 		if product == nil {
-			at = time.Now()
+			at = time.Now().UTC()
 		}
 		if product == nil {
 			if s.connections == nil {
@@ -740,7 +825,7 @@ func (s *Service) CheckUpstreamPurchasable(ctx context.Context, items []mappingc
 		if !product.IsActive {
 			status = mappingdomain.UpstreamStatusInactive
 		}
-		if err := s.persistAvailability(mapping.ID, product, status, at); err != nil {
+		if err := s.persistAvailability(mapping, product, status, at); err != nil {
 			return fmt.Errorf("%w: %v", mappingcontract.ErrUpstreamCheckFailed, err)
 		}
 		if !product.IsActive {
@@ -782,7 +867,7 @@ func (s *Service) ReportUpstreamUnavailable(ctx context.Context, productID, skuI
 	if mapping == nil {
 		return mappingcontract.ErrMappingNotFound
 	}
-	at := time.Now()
+	at := time.Now().UTC()
 	switch code {
 	case "product_not_found", "product_unavailable", "product_deleted":
 		status := mappingdomain.UpstreamStatusInactive
@@ -820,7 +905,7 @@ func (s *Service) ReportUpstreamUnavailable(ctx context.Context, productID, skuI
 				return err
 			}
 			if sm.UpstreamIsActive != active || sm.UpstreamStock != 0 {
-				return repos.Products.QuickUpdate(strconv.FormatUint(uint64(productID), 10), map[string]interface{}{"updated_at": time.Now()})
+				return repos.Products.QuickUpdate(strconv.FormatUint(uint64(productID), 10), map[string]interface{}{"updated_at": time.Now().UTC()})
 			}
 			return nil
 		})

@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { useSiteBrandStore } from '@/stores/siteBrand'
 import NoticeHost from '@/components/NoticeHost.vue'
 import ConfirmDialogHost from '@/components/ConfirmDialogHost.vue'
+import ReloginDialogHost from '@/components/ReloginDialogHost.vue'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -21,4 +22,5 @@ watchEffect(() => {
   <RouterView />
   <NoticeHost />
   <ConfirmDialogHost />
+  <ReloginDialogHost />
 </template>

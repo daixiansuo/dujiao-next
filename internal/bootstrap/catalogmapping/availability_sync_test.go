@@ -254,7 +254,7 @@ func TestUnchangedAvailabilitySyncDoesNotEmitIncrementalProducts(t *testing.T) {
 				}
 				_, total, err = store.List(productcontract.ListFilter{UpdatedAfter: &watermark})
 				want := int64(1)
-				if change == "price" && !autoPrice {
+				if change == "wholesale" && !autoPrice {
 					want = 0
 				}
 				if err != nil || total != want {
@@ -275,5 +275,190 @@ func TestUnchangedAvailabilitySyncDoesNotEmitIncrementalProducts(t *testing.T) {
 				t.Fatalf("unchanged empty specs total=%d err=%v", total, err)
 			}
 		})
+	}
+}
+
+// 单品和库存任务都要允许同一个商品同时存在明确停售、待价及正常恢复的规格。
+func TestRecoveryIsolatesUnpricedSKUs(t *testing.T) {
+	for _, scheduled := range []bool{false, true} {
+		t.Run(testSyncName(scheduled), func(t *testing.T) {
+			source := availabilityProduct(0)
+			source.SKUs[0].IsActive = false
+			source.SKUs = append(source.SKUs,
+				upstream.UpstreamSKU{ID: 202, IsActive: true, PriceAmount: "invalid", StockQuantity: 10},
+				upstream.UpstreamSKU{ID: 203, IsActive: true, PriceAmount: "12.00", StockQuantity: -1})
+			svc, db, mapping, skuID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if scheduled {
+					listProductsHandler([]upstream.UpstreamProduct{source}, true)(w, r)
+					return
+				}
+				writeAvailabilityProduct(w, source)
+			})
+			if err := db.Model(&siteconnectiondomain.Connection{}).Where("id = ?", mapping.ConnectionID).Updates(map[string]interface{}{"auto_sync_price": true, "exchange_rate": 2, "price_markup_mode": "fixed_amount", "price_markup_amount": 3}).Error; err != nil {
+				t.Fatal(err)
+			}
+			var ids []uint
+			for i, remote := range source.SKUs[1:] {
+				item := productdomain.ProductSKU{ProductID: mapping.LocalProductID, SKUCode: []string{"PENDING", "READY"}[i], PriceAmount: money.FromDecimal(decimal.NewFromInt(11)), IsActive: true}
+				if err := db.Create(&item).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Create(&mappingdomain.SKUMapping{ProductMappingID: mapping.ID, LocalSKUID: item.ID, UpstreamSKUID: remote.ID, UpstreamIsActive: true}).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := svc.ReportUpstreamUnavailable(context.Background(), mapping.LocalProductID, item.ID, "sku_unavailable"); err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, item.ID)
+			}
+			run := func() error {
+				if scheduled {
+					return svc.SyncConnectionStock(mapping.ConnectionID, []mappingdomain.Mapping{*mapping}, 50, 10)
+				}
+				return svc.SyncProduct(mapping.ID)
+			}
+			if err := run(); !errors.Is(err, mappingcontract.ErrUpstreamCheckFailed) {
+				t.Fatalf("expected partial failure: %v", err)
+			}
+			stopped := loadAvailabilityState(t, db, mapping.ID, skuID)
+			pending := loadAvailabilityState(t, db, mapping.ID, ids[0])
+			ready := loadAvailabilityState(t, db, mapping.ID, ids[1])
+			if stopped.stock.UpstreamIsActive || stopped.stock.UpstreamStock != 0 || pending.stock.UpstreamIsActive || pending.stock.UpstreamStock != 0 || pending.sku.PriceAmount.String() != "11.00" {
+				t.Fatal("stopped or unpriced SKU became available")
+			}
+			if !ready.stock.UpstreamIsActive || ready.stock.UpstreamStock != -1 || ready.sku.PriceAmount.String() != "27.00" || ready.sku.CostPriceAmount.String() != "24.00" {
+				t.Fatalf("priced SKU failed to recover: %+v", ready)
+			}
+			source.SKUs[1].PriceAmount = "10.00"
+			if err := run(); err != nil {
+				t.Fatal(err)
+			}
+			pending = loadAvailabilityState(t, db, mapping.ID, ids[0])
+			if !pending.stock.UpstreamIsActive || pending.stock.UpstreamStock != 10 || pending.sku.PriceAmount.String() != "23.00" {
+				t.Fatalf("retry failed: %+v", pending)
+			}
+		})
+	}
+}
+
+func TestIncompleteWholesalePreservesExistingTiersAndDefersRecovery(t *testing.T) {
+	source := availabilityProduct(20)
+	source.WholesalePrices = productdomain.WholesalePriceTiers{
+		{SKUID: 201, MinQuantity: 5, UnitPrice: money.FromDecimal(decimal.NewFromInt(8))},
+		{SKUID: 999, MinQuantity: 10, UnitPrice: money.FromDecimal(decimal.NewFromInt(6))},
+	}
+	svc, db, mapping, skuID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) { writeAvailabilityProduct(w, source) })
+	if err := db.Model(&siteconnectiondomain.Connection{}).Where("id = ?", mapping.ConnectionID).Update("auto_sync_price", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	old := productdomain.WholesalePriceTiers{{MinQuantity: 12, UnitPrice: money.FromDecimal(decimal.NewFromInt(7))}}
+	if err := db.Model(&productdomain.Product{}).Where("id = ?", mapping.LocalProductID).Update("wholesale_prices", old).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReportUpstreamUnavailable(context.Background(), mapping.LocalProductID, skuID, "product_unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncProduct(mapping.ID); !errors.Is(err, mappingcontract.ErrUpstreamCheckFailed) {
+		t.Fatalf("partial wholesale error: %v", err)
+	}
+	got := loadAvailabilityState(t, db, mapping.ID, skuID)
+	if len(got.product.WholesalePrices) != 1 || got.product.WholesalePrices[0].MinQuantity != 12 || got.stock.UpstreamIsActive || got.stock.UpstreamStock != 0 || got.mapping.UpstreamStatus != mappingdomain.UpstreamStatusInactive {
+		t.Fatalf("partial tiers unexpectedly applied: %+v", got)
+	}
+	source.WholesalePrices[1].SKUID = 201
+	if err := svc.SyncProduct(mapping.ID); err != nil {
+		t.Fatal(err)
+	}
+	got = loadAvailabilityState(t, db, mapping.ID, skuID)
+	if !got.stock.UpstreamIsActive || got.stock.UpstreamStock != 20 || len(got.product.WholesalePrices) != 2 {
+		t.Fatalf("complete tiers did not restore: %+v", got)
+	}
+}
+
+func TestSyncRejectsMismatchedConnection(t *testing.T) {
+	source := availabilityProduct(0)
+	source.IsActive = false
+	svc, db, mapping, skuID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		listProductsHandler([]upstream.UpstreamProduct{source}, true)(w, r)
+	})
+	wrong := *mapping
+	wrong.ConnectionID++
+	if err := svc.SyncConnectionStock(mapping.ConnectionID, []mappingdomain.Mapping{wrong}, 50, 10); !errors.Is(err, mappingcontract.ErrMappingNotFound) {
+		t.Fatalf("wrong connection error: %v", err)
+	}
+	got := loadAvailabilityState(t, db, mapping.ID, skuID)
+	if !got.stock.UpstreamIsActive || got.stock.UpstreamStock != 100 || got.mapping.LastSyncedAt != nil {
+		t.Fatal("different connection overwrote stock")
+	}
+}
+
+func TestNonMinimumSKUChangesAdvanceProductEditVersionOnce(t *testing.T) {
+	source := availabilityProduct(50)
+	source.SKUs = append(source.SKUs, upstream.UpstreamSKU{ID: 202, SKUCode: "SECOND", PriceAmount: "20.00", IsActive: true, StockQuantity: 50})
+	svc, db, mapping, skuID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) { writeAvailabilityProduct(w, source) })
+	if err := db.Model(&siteconnectiondomain.Connection{}).Where("id = ?", mapping.ConnectionID).Update("auto_sync_price", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncProduct(mapping.ID); err != nil {
+		t.Fatal(err)
+	}
+	before := loadAvailabilityState(t, db, mapping.ID, skuID)
+	writes := 0
+	if err := db.Callback().Update().Before("gorm:update").Register("test:edit_version", func(tx *gorm.DB) {
+		if tx.Statement.Table == "products" {
+			writes++
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []string{"price", "spec"} {
+		writes = 0
+		if change == "price" {
+			source.SKUs[1].PriceAmount = "21.00"
+		} else {
+			source.SKUs[1].SpecValues = jsonmap.JSON{"edition": "new"}
+		}
+		if err := svc.SyncProduct(mapping.ID); err != nil {
+			t.Fatal(err)
+		}
+		after := loadAvailabilityState(t, db, mapping.ID, skuID)
+		if writes != 1 || !after.product.UpdatedAt.After(before.product.UpdatedAt) || !after.product.PriceAmount.Equal(before.product.PriceAmount.Decimal) || !after.product.CostPriceAmount.Equal(before.product.CostPriceAmount.Decimal) {
+			t.Fatalf("non-minimum %s change should advance edit version once: writes=%d", change, writes)
+		}
+		if err := svc.SyncProduct(mapping.ID); err != nil {
+			t.Fatal(err)
+		}
+		if writes != 1 {
+			t.Fatalf("unchanged %s emitted a duplicate product update", change)
+		}
+		before = after
+	}
+}
+
+func TestRecoveryPricesEveryLocalSKUMappedToSameSource(t *testing.T) {
+	source := availabilityProduct(12)
+	source.SKUs[0].PriceAmount = "24.00"
+	svc, db, mapping, skuID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) { writeAvailabilityProduct(w, source) })
+	if err := db.Model(&siteconnectiondomain.Connection{}).Where("id = ?", mapping.ConnectionID).Update("auto_sync_price", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	sibling := productdomain.ProductSKU{ProductID: mapping.LocalProductID, SKUCode: "ALIAS", IsActive: true}
+	if err := db.Create(&sibling).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&mappingdomain.SKUMapping{ProductMappingID: mapping.ID, LocalSKUID: sibling.ID, UpstreamSKUID: 201, UpstreamIsActive: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReportUpstreamUnavailable(context.Background(), mapping.LocalProductID, skuID, "product_unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncProduct(mapping.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint{skuID, sibling.ID} {
+		got := loadAvailabilityState(t, db, mapping.ID, id)
+		if !got.stock.UpstreamIsActive || got.sku.PriceAmount.String() != "24.00" || got.sku.CostPriceAmount.String() != "24.00" || got.stock.UpstreamStock != 12 {
+			t.Fatalf("local sku %d recovered with stale prices: %+v", id, got)
+		}
 	}
 }

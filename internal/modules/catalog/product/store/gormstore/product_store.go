@@ -198,7 +198,9 @@ func (r *ProductStore) list(filter productcontract.ListFilter, order string) ([]
 	if filter.UpdatedAfter != nil {
 		// 库存变化落在 SKU（人工库存预占/售出）与卡密行上，不会改动商品行本身；
 		// 下游增量同步依赖此过滤，需一并纳入，否则库存变化要等每日全量同步才可见。
-		after := *filter.UpdatedAfter
+		// 游标可能来自下游的本地时区（如 +08:00），而本库时间戳按 UTC 写入；
+		// SQLite 按文本比较，不归一会把同一时刻的变化判成"更旧"而整批漏掉。
+		after := filter.UpdatedAfter.UTC()
 		query = query.Where("(products.updated_at > ? OR "+
 			"EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.updated_at > ?) OR "+
 			"EXISTS (SELECT 1 FROM card_secrets cs WHERE cs.product_id = products.id AND cs.updated_at > ?))",
@@ -470,7 +472,17 @@ func (r *ProductStore) Create(product *productdomain.Product) error {
 // 而 SKU 删除是硬删除，级联 upsert 会把已删除的规格按原 ID 重新插回（issue #344）。
 // SKU 一律由 SKURepository 独占管理。
 func (r *ProductStore) Update(product *productdomain.Product) error {
-	return r.db.Omit(clause.Associations).Save(product).Error
+	// 表单读取后，批量换图或同步可能已修改商品。条件更新失败时令整个编辑事务回滚，
+	// 避免 Save 的插入回退复活已删除的记录。
+	result := r.db.Model(product).Where("updated_at = ? AND deleted_at IS NULL", product.UpdatedAt).
+		Select("*").Omit(clause.Associations).Updates(product)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return productcontract.ErrProductChanged
+	}
+	return nil
 }
 
 // QuickUpdate 快速更新商品指定字段

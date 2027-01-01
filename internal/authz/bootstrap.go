@@ -27,6 +27,7 @@ func BuiltinRoleSeeds() []RoleSeed {
 				{Object: "/admin/authz/me", Action: "GET"},
 				{Object: "/admin/2fa/status", Action: "GET"},
 				{Object: "/admin/password", Action: "PUT"},                       // 所有管理员均可修改自己密码
+				{Object: "/admin/auth/refresh", Action: "POST"},                  // 所有管理员均可续期自己的会话
 				{Object: "/admin/2fa/setup", Action: "POST"},                     // 自助绑定 2FA
 				{Object: "/admin/2fa/enable", Action: "POST"},                    // 自助启用 2FA
 				{Object: "/admin/2fa/disable", Action: "POST"},                   // 自助关闭 2FA
@@ -202,6 +203,8 @@ func BuiltinRoleSeeds() []RoleSeed {
 				{Object: "/admin/payments/:id", Action: "GET"},
 				{Object: "/admin/payments/export", Action: "GET"},
 				{Object: "/admin/payment-channels", Action: "*"},
+				{Object: "/admin/payment-channels/checkout-default", Action: "GET"},
+				{Object: "/admin/payment-channels/checkout-default", Action: "PUT"},
 				{Object: "/admin/payment-channels/:id", Action: "*"},
 				{Object: "/admin/payment-channels/:id/wechatpay-public-key-test", Action: "POST"},
 				{Object: "/admin/orders", Action: "GET"},

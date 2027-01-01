@@ -13,6 +13,7 @@ var (
 	ErrProductStockDisplayInvalid   = errors.New("product stock display invalid")
 	ErrFulfillmentInvalid           = errors.New("fulfillment invalid")
 	ErrManualStockInvalid           = errors.New("manual stock invalid")
+	ErrProductChanged               = errors.New("product changed during editing")
 	ErrProductSKUInvalid            = errors.New("product sku invalid")
 	ErrProductAffiliateRateInvalid  = errors.New("product affiliate rate invalid")
 	ErrProductSKUHasCardSecretStock = errors.New("product sku has card secret stock")

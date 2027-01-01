@@ -55,10 +55,12 @@ type pagedProductsAdapter struct {
 	ignorePage    bool
 	clampPageSize int
 	calls         int
+	categoryIDs   []uint
 }
 
 func (a *pagedProductsAdapter) ListProducts(_ context.Context, opts upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
 	a.calls++
+	a.categoryIDs = append(a.categoryIDs, opts.CategoryID)
 	page := opts.Page
 	if a.ignorePage {
 		page = 1
@@ -69,12 +71,16 @@ func (a *pagedProductsAdapter) ListProducts(_ context.Context, opts upstream.Lis
 	}
 	var items []upstream.UpstreamProduct
 	for id := (page-1)*pageSize + 1; id <= a.total && len(items) < pageSize; id++ {
-		items = append(items, upstream.UpstreamProduct{ID: uint(id), CategoryID: uint(id % 3)})
+		catID := uint(id % 3)
+		if opts.CategoryID != 0 {
+			catID = opts.CategoryID
+		}
+		items = append(items, upstream.UpstreamProduct{ID: uint(id), CategoryID: catID})
 	}
 	if a.ignorePage {
-		return &upstream.ProductListResult{Total: 1 << 30, Items: items, Page: page, PageSize: pageSize}, nil
+		return &upstream.ProductListResult{Total: 1 << 30, Items: items, CategoryID: opts.CategoryID, Page: page, PageSize: pageSize}, nil
 	}
-	return &upstream.ProductListResult{Total: a.total, Items: items, Page: page, PageSize: pageSize}, nil
+	return &upstream.ProductListResult{Total: a.total, Items: items, CategoryID: opts.CategoryID, Page: page, PageSize: pageSize}, nil
 }
 
 func TestListAllUpstreamProductsWalksEveryPage(t *testing.T) {
@@ -120,6 +126,22 @@ func TestUpstreamScanPageSizeUsesExistingSettingsAndDefault(t *testing.T) {
 				t.Fatalf("page size = %d, want %d", got, test.want)
 			}
 		})
+	}
+}
+
+func TestListUpstreamProductsByCategoryPassesCategoryIDAcrossPages(t *testing.T) {
+	adapter := &pagedProductsAdapter{total: 120, clampPageSize: 50}
+	products, _, err := scanImportProducts(adapter, 200, 0, 9, func(p upstream.UpstreamProduct) bool { return true })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(products) != 120 || adapter.calls != 3 {
+		t.Fatalf("expected 120 products in 3 calls, got %d in %d", len(products), adapter.calls)
+	}
+	for i, catID := range adapter.categoryIDs {
+		if catID != 9 {
+			t.Fatalf("page %d call expected CategoryID=9, got %d", i+1, catID)
+		}
 	}
 }
 
@@ -290,7 +312,7 @@ func TestCatalogSharesPagesAndCounts(t *testing.T) {
 		t.Fatalf("first page fetched %d times", a.calls)
 	}
 	first, _ := s.ListCatalog(ctx, 1, "", 0, false)
-	if _, _, err := s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, first.Version); !errors.Is(err, ErrCatalogIncomplete) {
+	if _, _, err := s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, first.Version, false); !errors.Is(err, ErrCatalogIncomplete) {
 		t.Fatal("partial catalog accepted")
 	}
 	counts, n, err := s.ListUpstreamCategoryCounts(ctx, 1)
@@ -316,6 +338,10 @@ func TestCatalogSharesPagesAndCounts(t *testing.T) {
 type catalogPageFunc struct {
 	upstream.Adapter
 	list func(upstream.ListProductsOpts) (*upstream.ProductListResult, error)
+}
+
+func (a catalogPageFunc) ListCategories(context.Context) (*upstream.CategoryListResult, error) {
+	return &upstream.CategoryListResult{Supported: false}, nil
 }
 
 func (a catalogPageFunc) ListProducts(_ context.Context, opts upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
@@ -363,7 +389,7 @@ func TestCatalogRejectsInconsistentPagination(t *testing.T) {
 			if !errors.Is(err, ErrCatalogIncomplete) {
 				t.Fatalf("partial count accepted: %v", err)
 			}
-			if _, _, err = s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, ""); !errors.Is(err, ErrCatalogIncomplete) {
+			if _, _, err = s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, "", false); !errors.Is(err, ErrCatalogIncomplete) {
 				t.Fatal("legacy import accepted a partial scan")
 			}
 		})
@@ -412,7 +438,7 @@ func TestCatalogPreviewDriftKeepsBrowsingWithoutAuthorizingImport(t *testing.T) 
 			if err != nil || last.Complete || !last.Incomplete || !last.Changed || last.Page != 3 || len(last.Items) != 2 {
 				t.Fatalf("last=%+v err=%v", last, err)
 			}
-			if _, _, err := s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, first.Version); !errors.Is(err, ErrCatalogIncomplete) {
+			if _, _, err := s.categoryTargets(&siteconnectiondomain.Connection{ID: 1}, a, 1, first.Version, false); !errors.Is(err, ErrCatalogIncomplete) {
 				t.Fatal("changed catalog used for category import")
 			}
 			if _, _, err := s.ListUpstreamCategoryCounts(ctx, 1); !errors.Is(err, ErrCatalogIncomplete) || calls != 3 {
@@ -472,5 +498,93 @@ func TestCatalogCategoriesHonorRequestCancellation(t *testing.T) {
 	cancel()
 	if _, _, err := s.ListUpstreamCategories(ctx, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("category request ignored cancellation: %v", err)
+	}
+}
+
+func TestCatalogIsolatedByConnectionAndCredentials(t *testing.T) {
+	var cache catalogCache
+	first := siteconnectiondomain.Connection{ID: 1, BaseURL: "https://example.test", ApiKey: "key-a", ApiSecret: "secret-a"}
+	other := first
+	other.ID = 2
+	a, b := cache.entry(&first), cache.entry(&other)
+	a.items = []CatalogItem{{ID: 42, CategoryID: 9}}
+	b.items = []CatalogItem{{ID: 42, CategoryID: 11}}
+	if a == b || cache.entry(&first).items[0].CategoryID != 9 {
+		t.Fatal("connections with identical products shared catalog state")
+	}
+	first.ApiSecret = "secret-b"
+	if next := cache.entry(&first); next == a || len(next.items) != 0 || cache.entry(&other) != b {
+		t.Fatal("credential rotation did not invalidate only its own catalog")
+	}
+}
+
+func TestCategoryScanRestartsUnfilteredOnceOnLaterMismatch(t *testing.T) {
+	for _, reason := range []string{"missing_echo", "other_category", "wrong_echo"} {
+		t.Run(reason, func(t *testing.T) {
+			calls := 0
+			adapter := catalogPageFunc{list: func(o upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+				calls++
+				r := &upstream.ProductListResult{Page: o.Page, PageSize: 1, Total: 2, CategoryID: o.CategoryID, Items: []upstream.UpstreamProduct{{ID: uint(o.Page), CategoryID: 9}}}
+				if o.CategoryID == 0 {
+					if calls != o.Page+2 {
+						t.Fatalf("fallback did not restart at page 1: %+v", o)
+					}
+					r.Items[0].ID += 10
+					if o.Page == 2 {
+						r.Items[0].CategoryID = 8
+					}
+				} else if o.Page == 2 {
+					switch reason {
+					case "missing_echo":
+						r.CategoryID = 0
+					case "other_category":
+						r.Items[0].CategoryID = 8
+					case "wrong_echo":
+						r.CategoryID = 8
+					}
+				}
+				return r, nil
+			}}
+			got, ids, err := scanImportProducts(adapter, 50, 0, 9, func(p upstream.UpstreamProduct) bool { return p.CategoryID == 9 })
+			if err != nil || calls != 4 || len(got) != 1 || len(ids) != 1 || ids[0] != 11 || got[11].ID != 11 {
+				t.Fatalf("mixed scopes: %v %v %v calls %d", got, ids, err, calls)
+			}
+		})
+	}
+}
+
+func TestCatalogScanRejectsFilteredOrDriftingStockSnapshot(t *testing.T) {
+	for _, reason := range []string{"category_mismatch", "scope_changed", "page_size_changed", "duplicate"} {
+		t.Run(reason, func(t *testing.T) {
+			scan := catalogScan{size: 2, includeInactive: true}
+			adapter := catalogPageFunc{list: func(o upstream.ListProductsOpts) (*upstream.ProductListResult, error) {
+				if !o.IncludeInactive || o.CategoryID != 0 {
+					t.Fatalf("wrong stock scan options %+v", o)
+				}
+				r := &upstream.ProductListResult{Total: 3, IncludesInactive: true, PageSize: 2, Page: o.Page, Items: []upstream.UpstreamProduct{{ID: 1}, {ID: 2}}}
+				if o.Page == 2 {
+					r.Items = []upstream.UpstreamProduct{{ID: 3}}
+					switch reason {
+					case "category_mismatch":
+						r.CategoryID = 9
+					case "scope_changed":
+						r.IncludesInactive = false
+					case "page_size_changed":
+						r.PageSize = 1
+					case "duplicate":
+						r.Items = append(r.Items, upstream.UpstreamProduct{ID: 2})
+					}
+				}
+				return r, nil
+			}}
+			for range 2 {
+				if _, err := scan.next(context.Background(), adapter); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scan.complete || !scan.invalid || scan.reason != reason {
+				t.Fatalf("bad stock snapshot accepted: %+v", scan)
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	categoryapp "github.com/dujiao-next/internal/modules/catalog/category/application"
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	settingsintegration "github.com/dujiao-next/internal/modules/settings/schema/integration"
 	siteconnectiondomain "github.com/dujiao-next/internal/modules/siteconnection/domain"
@@ -81,7 +82,7 @@ type AvailabilitySKUMappingRepository interface {
 type AvailabilitySKURepository interface {
 	SKURepository
 	UpdatePrices(id uint, price, cost money.Amount) error
-	UpdateSyncFields(item *productdomain.ProductSKU, applyPrice bool) error
+	UpdateSyncFields(item *productdomain.ProductSKU, fields productcontract.SKUSyncFields) error
 }
 
 // AvailabilityRepositories 的所有仓储必须绑定到同一个短事务。

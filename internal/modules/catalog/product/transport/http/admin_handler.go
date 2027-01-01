@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	mappingcontract "github.com/dujiao-next/internal/modules/catalog/mapping/contract"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
@@ -297,6 +298,7 @@ type WholesalePriceRequest struct {
 
 // CreateProductRequest 创建商品请求
 type CreateProductRequest struct {
+	ExpectedUpdatedAt   *time.Time               `json:"expected_updated_at"`
 	CategoryID          uint                     `json:"category_id" binding:"required"`
 	Slug                string                   `json:"slug" binding:"required"`
 	SeoMetaJSON         map[string]interface{}   `json:"seo_meta"`
@@ -414,6 +416,7 @@ func toCreateProductInput(req *CreateProductRequest) (productwrite.CreateProduct
 		return productwrite.CreateProductInput{}, err
 	}
 	return productwrite.CreateProductInput{
+		ExpectedUpdatedAt:       req.ExpectedUpdatedAt,
 		CategoryID:              req.CategoryID,
 		Slug:                    req.Slug,
 		SeoMetaJSON:             req.SeoMetaJSON,
@@ -535,6 +538,10 @@ func (h *AdminProductHandler) UpdateProduct(c *gin.Context) {
 
 	product, err := h.writer.Update(id, input)
 	if err != nil {
+		if errors.Is(err, productcontract.ErrProductChanged) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.product_changed", nil)
+			return
+		}
 		if errors.Is(err, productcontract.ErrNotFound) {
 			ginutil.RespondError(c, response.CodeNotFound, "error.product_not_found", nil)
 			return

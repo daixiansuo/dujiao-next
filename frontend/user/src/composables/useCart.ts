@@ -1,6 +1,5 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { resolveAutoAvailableStock } from '../utils/publicStock'
 import { useCartStore, type CartItem } from '../stores/cart'
 import { useAppStore } from '../stores/app'
 import { amountToCents, centsToAmount, parseInteger } from '../utils/money'
@@ -10,6 +9,7 @@ import {
   cartItemPurchaseLimit as itemPurchaseLimit,
   cartItemPurchaseMin as itemPurchaseMin,
 } from '../utils/cartStock'
+import { resolveAutoStockLimit } from '../utils/publicStock'
 import { getImageUrl } from '../utils/image'
 import { useLocalized } from './useProduct'
 import { toast } from './useToast'
@@ -150,7 +150,7 @@ export function useCart() {
       return Math.max(upstreamStock, 0)
     }
     if (item.fulfillmentType === 'auto') {
-      return resolveAutoAvailableStock(item.skuAutoStockAvailable)
+      return resolveAutoStockLimit(item.skuAutoStockAvailable)
     }
     const total = normalizeManualStockTotal(item.skuManualStockTotal)
     if (total === -1) return null

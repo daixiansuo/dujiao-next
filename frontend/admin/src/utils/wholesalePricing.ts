@@ -5,6 +5,7 @@ export type WholesaleSkuLike = {
   sku_code?: string
   spec_values?: LocalizedText | string | null
   price_amount?: number | string
+  cost_price_amount?: number | string
   sort_order?: number
   is_active?: boolean
 }
@@ -206,4 +207,20 @@ export const buildWholesaleSkuPriceReferences = (
       }
     })
     .filter((item): item is WholesaleSkuPriceReference => item !== null)
+}
+
+// 各规格分别比较，不能拿不同规格的最低售价和最低成本相减。
+export const hasMappedPriceBelowCost = (product: WholesaleProductLike & {
+  is_mapped?: boolean
+  wholesale_prices?: WholesaleTierLike[]
+}) => {
+  if (!product.is_mapped) return false
+  return (product.skus || []).some((sku) => {
+    const cost = parsePositiveNumber(sku.cost_price_amount)
+    if (sku.is_active === false || cost === null) return false
+    const retail = Number(sku.price_amount)
+    if (Number.isFinite(retail) && retail < cost) return true
+    const tier = lowestWholesaleTierUnitPrice(tiersForSku(product.wholesale_prices, sku))
+    return tier !== null && tier < cost
+  })
 }

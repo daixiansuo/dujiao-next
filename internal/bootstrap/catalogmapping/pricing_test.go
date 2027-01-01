@@ -82,6 +82,7 @@ func TestMarkupManualAndScheduledSync(t *testing.T) {
 					}
 					if err := db.Model(&productdomain.Product{}).Where("id = ?", mapping.LocalProductID).Updates(map[string]any{
 						"title_json": jsonmap.JSON{"zh-CN": "local title"}, "description_json": jsonmap.JSON{"zh-CN": "local description"},
+						"wholesale_prices": productdomain.WholesalePriceTiers{{MinQuantity: 10, UnitPrice: money.FromDecimal(decimal.NewFromInt(6))}},
 					}).Error; err != nil {
 						t.Fatal(err)
 					}
@@ -108,12 +109,12 @@ func TestMarkupManualAndScheduledSync(t *testing.T) {
 						existingPrice, newPrice, wholesale = "14.00", "19.60", "11.20"
 					}
 					if !autoPrice {
-						existingPrice = "10.00"
+						existingPrice, wholesale = "10.00", "6.00"
 					}
 					if skus[0].PriceAmount.String() != existingPrice || skus[1].PriceAmount.String() != newPrice || skus[1].CostPriceAmount.String() != "14.00" {
 						t.Fatalf("unexpected SKU pricing: %+v", skus)
 					}
-					if autoPrice && skus[0].CostPriceAmount.String() != "10.00" {
+					if skus[0].CostPriceAmount.String() != "10.00" {
 						t.Fatalf("cost must exclude markup: %+v", skus[0])
 					}
 					var product productdomain.Product
@@ -123,7 +124,8 @@ func TestMarkupManualAndScheduledSync(t *testing.T) {
 					if product.PriceAmount.String() != existingPrice || product.TitleJSON["zh-CN"] != "local title" || product.DescriptionJSON["zh-CN"] != "local description" {
 						t.Fatalf("sync changed manual fields or base price: %+v", product)
 					}
-					if len(product.WholesalePrices) != 1 || product.WholesalePrices[0].SKUID != skus[0].ID || product.WholesalePrices[0].UnitPrice.String() != wholesale {
+					if len(product.WholesalePrices) != 1 || product.WholesalePrices[0].UnitPrice.String() != wholesale ||
+						(autoPrice && product.WholesalePrices[0].SKUID != skus[0].ID) || (!autoPrice && (product.WholesalePrices[0].SKUID != 0 || product.WholesalePrices[0].MinQuantity != 10)) {
 						t.Fatalf("wholesale pricing/scope: %+v", product.WholesalePrices)
 					}
 					var snapshot mappingdomain.SKUMapping
@@ -434,8 +436,13 @@ func TestBatchImportMarkupModeIsolation(t *testing.T) {
 						t.Fatalf("wrong batch price: %+v", product)
 					}
 				}
-				if categoryRequests.Load() != 0 {
-					t.Fatalf("unexpected category requests: %d", categoryRequests.Load())
+				var wantRequests int32
+				if byCategory && mode == "fixed_amount" {
+					// 仅探测一次服务端分类过滤能力，失败后仍按固定加价完成全量回退。
+					wantRequests = 1
+				}
+				if got := categoryRequests.Load(); got != wantRequests {
+					t.Fatalf("category requests = %d, want %d", got, wantRequests)
 				}
 			})
 		}
@@ -905,8 +912,8 @@ func TestSyncConnectionStockRechecksCompleteListMissingProduct(t *testing.T) {
 }
 
 func TestSyncConnectionStockDoesNotInferMissingFromIncompletePagination(t *testing.T) {
-	for _, repeatPage := range []bool{false, true} {
-		t.Run(map[bool]string{false: "empty next page", true: "repeated product"}[repeatPage], func(t *testing.T) {
+	for _, scenario := range []string{"empty next page", "repeated product", "mixed duplicate and new", "wrong category", "page size changed"} {
+		t.Run(scenario, func(t *testing.T) {
 			var detailCalls atomic.Int32
 			svc, db, mapping, skuID := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/api/v1/upstream/products" {
@@ -914,14 +921,25 @@ func TestSyncConnectionStockDoesNotInferMissingFromIncompletePagination(t *testi
 					http.NotFound(w, r)
 					return
 				}
-				items := []upstream.UpstreamProduct{}
-				if r.URL.Query().Get("page") == "1" || repeatPage {
-					other := availabilityProduct(1)
-					other.ID = 999
-					items = append(items, other)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				items := []upstream.UpstreamProduct{{ID: 991}, {ID: 992}}
+				size, category := 2, 0
+				if page > 1 {
+					switch scenario {
+					case "empty next page":
+						items = nil
+					case "mixed duplicate and new":
+						items[1].ID = 993
+					case "wrong category":
+						items = []upstream.UpstreamProduct{{ID: 993}}
+						category = 7
+					case "page size changed":
+						items = []upstream.UpstreamProduct{{ID: 993}}
+						size = 1
+					}
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": items, "total": 3, "includes_inactive": true})
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": items, "total": 3, "page_size": size, "includes_inactive": true, "category_id": category})
 			})
 			if err := svc.SyncConnectionStock(mapping.ConnectionID, []mappingdomain.Mapping{*mapping}, 50, 3); err == nil {
 				t.Fatal("incomplete pagination must report failure")
@@ -1293,6 +1311,10 @@ func TestBatchImportCategoryReviewsPendingOnly(t *testing.T) {
 func TestBatchImportCategoryValidatesOriginalScope(t *testing.T) {
 	var lists atomic.Int32
 	svc, _, mapping, _ := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/upstream/categories" {
+			http.NotFound(w, r)
+			return
+		}
 		products := []upstream.UpstreamProduct{batchReviewProduct(101), batchReviewProduct(102), batchReviewProduct(103)}
 		if lists.Add(1) > 1 {
 			products[0] = batchReviewProduct(104)
@@ -1329,6 +1351,8 @@ func TestBatchImportSelectedScanChecksCategoryAndAvailability(t *testing.T) {
 	var lists, details atomic.Int32
 	svc, _, mapping, _ := setupAvailabilityTest(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/upstream/categories":
+			http.NotFound(w, r) // 旧站不支持分类接口，仍须按选中 ID 和分类复核
 		case "/api/v1/upstream/products":
 			lists.Add(1)
 			listProductsHandler(products, true)(w, r)

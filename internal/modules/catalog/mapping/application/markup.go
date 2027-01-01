@@ -19,6 +19,25 @@ import (
 	"github.com/dujiao-next/internal/upstream"
 )
 
+// categoryPricingReady 区分明确到达根分类与父链断裂。后者不能按默认比例覆盖本地售价。
+func categoryPricingReady(conn *siteconnectiondomain.Connection, categoryID uint, parents map[uint]uint) bool {
+	if !usesCategoryMarkup(conn) {
+		return true
+	}
+	for depth := 0; categoryID != 0 && depth < maxCategoryDepth; depth++ {
+		if raw, exists := conn.CategoryMarkups[strconv.FormatUint(uint64(categoryID), 10)]; exists {
+			_, valid := parseCategoryMarkup(raw)
+			return valid
+		}
+		parent, exists := parents[categoryID]
+		if !exists {
+			return false
+		}
+		categoryID = parent
+	}
+	return categoryID == 0
+}
+
 // ReapplyMarkup 对指定连接的所有映射商品重新应用加价规则。
 // 会访问上游（补齐分类 ID、拉分类树），耗时可能到分钟级，不要放在保存请求里同步调用。
 func (s *Service) ReapplyMarkup(connectionID uint) (int, error) {
@@ -115,6 +134,9 @@ func (s *Service) reapplyMarkupPrices(conn *siteconnectiondomain.Connection, cat
 				(mapping.UpstreamCategoryID == 0 || categoryMarkupsNeedParents(conn.CategoryMarkups, mapping.UpstreamCategoryID)) {
 				return nil
 			}
+			if !categoryPricingReady(conn, mapping.UpstreamCategoryID, categoryParents) {
+				return mappingcontract.ErrUpstreamCategoryUnavailable
+			}
 			skuMappings, err := repos.SKUMappings.ListByProductMapping(mapping.ID)
 			if err != nil {
 				return err
@@ -130,6 +152,7 @@ func (s *Service) reapplyMarkupPrices(conn *siteconnectiondomain.Connection, cat
 				return mappingcontract.ErrMappingNotFound
 			}
 			markupPercent := ResolveCategoryMarkup(conn.PriceMarkupPercent, conn.CategoryMarkups, mapping.UpstreamCategoryID, categoryParents)
+			skuChanged := false
 			for _, sm := range skuMappings {
 				sku, err := repos.SKUs.GetByID(sm.LocalSKUID)
 				if err != nil {
@@ -140,13 +163,17 @@ func (s *Service) reapplyMarkupPrices(conn *siteconnectiondomain.Connection, cat
 				}
 				price := CalculateLocalPrice(sm.UpstreamPrice.Decimal, conn.ExchangeRate, markupPercent, conn.PriceMarkupAmount.Decimal, conn.PriceMarkupMode, conn.PriceRoundingMode)
 				cost := convertCurrency(sm.UpstreamPrice.Decimal, conn.ExchangeRate)
+				if sku.PriceAmount.Equal(price.Round(2)) && sku.CostPriceAmount.Equal(cost.Round(2)) {
+					continue
+				}
+				skuChanged = true
 				if err := repos.SKUs.UpdatePrices(sku.ID, money.FromDecimal(price.Round(2)), money.FromDecimal(cost.Round(2))); err != nil {
 					return fmt.Errorf("update SKU %d prices: %w", sku.ID, err)
 				}
 			}
 			// 汇总也必须读取本事务写入后的 SKU；任一步失败回滚整件商品，不能留下半套价格。
 			bound := &Service{products: repos.Products, skus: repos.SKUs}
-			if err := bound.recalcProductPrice(localProduct); err != nil {
+			if err := bound.recalcProductPrice(localProduct, skuChanged); err != nil {
 				return err
 			}
 			applied = true
@@ -214,22 +241,44 @@ func (s *Service) backfillUpstreamCategoryIDs(ctx context.Context, adapter upstr
 	return true
 }
 
-// recalcProductPrice 重新计算商品基准价格和成本价为最低活跃 SKU 价格
-func (s *Service) recalcProductPrice(product *productdomain.Product) error {
+// recalcProductPrice 显式重算时同时更新最低成本和售价。
+func (s *Service) recalcProductPrice(product *productdomain.Product, skuChanged bool) error {
+	fields := map[string]interface{}{}
+	if err := s.collectProductPrices(product, true, fields); err != nil {
+		return err
+	}
+	return s.applyProductChanges(product.ID, fields, skuChanged)
+}
+
+// 即使变更仅影响非最低价 SKU，也需推进商品编辑版本，避免旧表单覆盖已同步数据。
+func (s *Service) applyProductChanges(productID uint, fields map[string]interface{}, skuChanged bool) error {
+	if len(fields) == 0 {
+		if !skuChanged {
+			return nil
+		}
+		fields["updated_at"] = time.Now().UTC()
+	}
+	return s.products.QuickUpdate(strconv.FormatUint(uint64(productID), 10), fields)
+}
+
+func (s *Service) collectProductPrices(product *productdomain.Product, updateSalePrice bool, fields map[string]interface{}) error {
 	allSKUs, err := s.skus.ListByProduct(product.ID, true)
 	if err != nil {
 		return err
 	}
+	previousPrice, previousCost := product.PriceAmount, product.CostPriceAmount
 	if !setMinActiveSKUPrices(product, allSKUs) {
 		return nil
 	}
-	return s.products.QuickUpdate(
-		strconv.FormatUint(uint64(product.ID), 10),
-		map[string]interface{}{
-			"price_amount":      product.PriceAmount,
-			"cost_price_amount": product.CostPriceAmount,
-		},
-	)
+	if !updateSalePrice {
+		product.PriceAmount = previousPrice
+	} else if !previousPrice.Equal(product.PriceAmount.Decimal) {
+		fields["price_amount"] = product.PriceAmount
+	}
+	if !previousCost.Equal(product.CostPriceAmount.Decimal) {
+		fields["cost_price_amount"] = product.CostPriceAmount
+	}
+	return nil
 }
 
 // setMinActiveSKUPrices 从已加载的 SKU 汇总售价和成本，不进行数据库查询。

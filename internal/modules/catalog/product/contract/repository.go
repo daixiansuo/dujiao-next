@@ -77,3 +77,10 @@ type SKURepository interface {
 	ReleaseManualStock(skuID uint, quantity int) (int64, error)
 	ConsumeManualStock(skuID uint, quantity int) (int64, error)
 }
+
+// SKUSyncFields 标记本次同步确实变化的字段，避免从旧快照回写未参与同步的售价或规格。
+type SKUSyncFields struct {
+	Specification bool
+	Cost          bool
+	Price         bool
+}

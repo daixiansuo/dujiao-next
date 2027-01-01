@@ -40,31 +40,71 @@ func (a importListAdapter) ListProducts(ctx context.Context, opts upstream.ListP
 	return page, err
 }
 
+// 分类能力、自动建分类和分类加价共用一次请求。分类 0 只能全量拉取后本地过滤。
+func importCategories(adapter upstream.Adapter, category uint, needTree bool) (map[uint]upstream.UpstreamCategory, uint, error) {
+	if category == 0 && !needTree {
+		return nil, 0, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if !needTree {
+		// 能力探测不重试、不消耗为交易预留的突发额度。
+		ctx = upstream.WithCatalogPreview(ctx)
+	}
+	result, err := adapter.ListCategories(ctx)
+	if err != nil {
+		var cooldown *upstream.PreviewCooldown
+		if !needTree && !errors.As(err, &cooldown) && upstream.PreviewFailure(err) != "auth" {
+			// 固定加价等不依赖分类树的导入仍可使用旧站的完整目录。
+			return nil, 0, nil
+		}
+		return nil, 0, fmt.Errorf("fetch upstream categories: %w", err)
+	}
+	if result == nil || !result.Supported || !result.ProductCategoryFilter {
+		category = 0
+	}
+	if !needTree {
+		return nil, category, nil
+	}
+	categories, err := upstreamCategoryMap(result)
+	return categories, category, err
+}
+
 // 正式导入只接受严格扫描结果。按 ID 复核时复用探测页，扫描不划算就改取详情。
 // 整分类传入 selected=0，必须完整扫描并保留该分类的原始范围供校验。
-func scanImportProducts(adapter upstream.Adapter, size, selected int, keep func(upstream.UpstreamProduct) bool) (map[uint]upstream.UpstreamProduct, error) {
-	scan := catalogScan{size: size}
+func scanImportProducts(adapter upstream.Adapter, size, selected int, categoryID uint, keep func(upstream.UpstreamProduct) bool) (map[uint]upstream.UpstreamProduct, []uint, error) {
+	scan := catalogScan{size: size, categoryID: categoryID}
 	products := make(map[uint]upstream.UpstreamProduct)
+	var ids []uint
 	for !scan.complete {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		items, err := scan.next(ctx, importListAdapter{adapter})
 		cancel()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if scan.invalid {
-			return nil, ErrCatalogIncomplete
+			if scan.categoryID != 0 && scan.reason == "category_mismatch" {
+				// 已声明支持却忽略条件。丢弃所有过滤页，只允许一次从第一页全站重扫。
+				logger.Warnw("upstream_category_filter_ignored", "category_id", categoryID)
+				scan = catalogScan{size: scan.size}
+				clear(products)
+				ids = nil
+				continue
+			}
+			return nil, nil, ErrCatalogIncomplete
 		}
 		if selected > 0 && !scan.complete && scan.page == 1 && (scan.total+scan.size-1)/scan.size >= selected {
-			return nil, nil
+			return nil, nil, nil
 		}
 		for _, p := range items {
 			if keep(p) {
 				products[p.ID] = p
+				ids = append(ids, p.ID)
 			}
 		}
 	}
-	return products, nil
+	return products, ids, nil
 }
 
 // 扫描和详情两条路径在写入前统一校验。明确传入分类 0 表示仅允许未分类商品。
@@ -169,21 +209,17 @@ func (s *Service) BatchImportUpstreamProducts(
 		return nil, err
 	}
 	needCatMap := (autoCreateCategory && categoryID == 0) || usesCategoryMarkup(conn)
-	var catMap map[uint]upstream.UpstreamCategory
-	if needCatMap {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		fetched, fetchErr := s.fetchUpstreamCategoryMap(ctx, adapter)
-		if fetchErr != nil {
-			// 配了分类加价时拿不到分类树就不能算价，整批拒绝比写入错价安全。
-			return nil, fmt.Errorf("prefetch upstream categories: %w", fetchErr)
-		}
-		catMap = fetched
-	}
-
 	var expected *uint
+	var probeCategory uint
 	if len(expectedUpstreamCategoryID) > 0 {
 		expected = &expectedUpstreamCategoryID[0]
+		if len(upstreamProductIDs) >= upstreamBatchScanMinIDs {
+			probeCategory = *expected
+		}
+	}
+	catMap, filter, err := importCategories(adapter, probeCategory, needCatMap)
+	if err != nil {
+		return nil, err
 	}
 	var scanned map[uint]upstream.UpstreamProduct
 	if len(upstreamProductIDs) >= upstreamBatchScanMinIDs {
@@ -192,9 +228,12 @@ func (s *Service) BatchImportUpstreamProducts(
 			selected[id] = true
 		}
 		var scanErr error
-		scanned, scanErr = scanImportProducts(adapter, importPageSize, len(selected), func(p upstream.UpstreamProduct) bool { return selected[p.ID] })
+		scanned, _, scanErr = scanImportProducts(adapter, importPageSize, len(selected), filter, func(p upstream.UpstreamProduct) bool { return selected[p.ID] })
 		if scanErr != nil {
-			// 固定 ID 的批次可以丢弃不完整列表，逐件获取详情。
+			// 解析出的目录不完整时可以重取详情。限流、网络、鉴权错误不能放大成 N 个请求。
+			if !errors.Is(scanErr, ErrCatalogIncomplete) {
+				return nil, scanErr
+			}
 			logger.Warnw("upstream_batch_import_scan_fallback", "connection_id", connectionID, "batch_id", batchID,
 				"elapsed", time.Since(started), "error_type", fmt.Sprintf("%T", scanErr), "incomplete", errors.Is(scanErr, ErrCatalogIncomplete))
 		} else if scanned != nil {
@@ -246,15 +285,17 @@ type CategoryImportError struct {
 }
 
 type categoryReview struct {
-	existing map[uint]bool
-	fresh    map[uint]upstream.UpstreamProduct
+	categories map[uint]upstream.UpstreamCategory
+	strategy   string
+	existing   map[uint]bool
+	fresh      map[uint]upstream.UpstreamProduct
 }
 
 // 保留完整版本的原始 ID 和顺序。只用未映射数评估请求成本，不能缩小整站复核的校验范围。
-func (s *Service) categoryTargets(conn *siteconnectiondomain.Connection, adapter upstream.Adapter, category uint, version string) ([]uint, *categoryReview, error) {
+func (s *Service) categoryTargets(conn *siteconnectiondomain.Connection, adapter upstream.Adapter, category uint, version string, needTree bool) ([]uint, *categoryReview, error) {
 	size := importPageSize
 	var targets []uint
-	review := &categoryReview{}
+	review := &categoryReview{strategy: "scan"}
 	if version != "" {
 		e := s.catalogs.entry(conn)
 		e.mu.Lock()
@@ -287,28 +328,53 @@ func (s *Service) categoryTargets(conn *siteconnectiondomain.Connection, adapter
 				pending++
 			}
 		}
-		if pending <= pages {
+		if pending == 0 {
 			return targets, review, nil
 		}
+		if pending <= pages {
+			review.strategy = "detail"
+		}
 	}
-	// 未传版本的旧客户端仍须完成严格扫描，不能依据预览残页写入。
-	fresh, err := scanImportProducts(adapter, size, 0, func(p upstream.UpstreamProduct) bool {
-		if p.CategoryID != category {
-			return false
-		}
-		if version == "" {
-			targets = append(targets, p.ID)
-		}
-		return true
-	})
+	probeCategory := category
+	if review.strategy == "detail" {
+		probeCategory = 0
+	}
+	categories, filter, err := importCategories(adapter, probeCategory, needTree)
 	if err != nil {
 		return nil, nil, err
+	}
+	review.categories = categories
+	if review.strategy == "detail" {
+		// 先复核全部待写商品。若后面的商品已换分类，前面的商品也不能提前写入。
+		review.fresh = make(map[uint]upstream.UpstreamProduct)
+		for _, id := range targets {
+			if review.existing[id] {
+				continue
+			}
+			product, err := verifiedBatchProduct(adapter, id, nil, &category)
+			if errors.Is(err, ErrUpstreamCategoryChanged) || errors.Is(err, mappingcontract.ErrUpstreamProductNotFound) {
+				return nil, nil, ErrCatalogIncomplete
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			review.fresh[id] = *product
+		}
+		return targets, review, nil
+	}
+	// 未传版本的旧客户端仍须完成严格扫描，不能依据预览残页写入。
+	fresh, ids, err := scanImportProducts(adapter, size, 0, filter, func(p upstream.UpstreamProduct) bool { return p.CategoryID == category })
+	if err != nil {
+		return nil, nil, err
+	}
+	if version == "" {
+		targets = ids
 	}
 	if len(targets) != len(fresh) {
 		return nil, nil, ErrCatalogIncomplete
 	}
 	for _, id := range targets {
-		if _, ok := fresh[id]; !ok {
+		if product, ok := fresh[id]; !ok || (version != "" && !review.existing[id] && !product.IsActive) {
 			return nil, nil, ErrCatalogIncomplete
 		}
 	}
@@ -367,7 +433,8 @@ func (s *Service) BatchImportByCategory(
 	if len(catalogVersion) > 0 {
 		version = catalogVersion[0]
 	}
-	targets, review, err := s.categoryTargets(conn, adapter, upstreamCategoryID, version)
+	needTree := (autoCreateCategory && localCategoryID == 0) || usesCategoryMarkup(conn)
+	targets, review, err := s.categoryTargets(conn, adapter, upstreamCategoryID, version, needTree)
 	if err != nil {
 		return nil, err
 	}
@@ -382,30 +449,30 @@ func (s *Service) BatchImportByCategory(
 		result.MappedIDs = targets
 		return result, nil
 	}
-	strategy := "detail"
-	if review.fresh != nil {
-		strategy = "scan"
+	// 网络复核期间管理员可能刷新目录、更新连接，写入前再次确认版本。
+	if version != "" {
+		latest, err := s.connections.GetByID(connectionID)
+		if err != nil {
+			return nil, err
+		}
+		if latest == nil {
+			return nil, siteconnectioncontract.ErrNotFound
+		}
+		e := s.catalogs.entry(latest)
+		e.mu.Lock()
+		valid := e.version == version && e.scan.complete && !e.scan.invalid && !e.scan.changed
+		e.mu.Unlock()
+		if !valid {
+			return nil, ErrCatalogIncomplete
+		}
 	}
-	logger.Infow("upstream_category_import_review", "connection_id", connectionID, "batch_id", batchID, "strategy", strategy, "pending", result.Total-result.ExistingCount, "elapsed", time.Since(started))
+	logger.Infow("upstream_category_import_review", "connection_id", connectionID, "batch_id", batchID, "strategy", review.strategy, "pending", result.Total-result.ExistingCount, "elapsed", time.Since(started))
 
 	// 确定本地分类 ID
 	categoryID := localCategoryID
 	categoryName := ""
 
-	// 分类树只拉这一次：自动创建要用它，配了分类加价的连接算价也要用它。
-	// 之前只在自动创建分支里拉，其他情况每个商品各自拉一遍，200 个商品就是 200 次请求。
-	needCatMap := (autoCreateCategory && categoryID == 0) || usesCategoryMarkup(conn)
-	var catMap map[uint]upstream.UpstreamCategory
-	if needCatMap {
-		catCtx, catCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer catCancel()
-		fetched, catErr := s.fetchUpstreamCategoryMap(catCtx, adapter)
-		if catErr != nil {
-			return nil, fmt.Errorf("fetch upstream categories: %w", catErr)
-		}
-		catMap = fetched
-	}
-
+	catMap := review.categories
 	if autoCreateCategory && categoryID == 0 {
 		cat, createErr := s.findOrCreateCategoryFromUpstream(upstreamCategoryID, catMap)
 		if createErr != nil {

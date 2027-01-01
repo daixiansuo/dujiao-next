@@ -23,7 +23,7 @@ import ProductEditModal from './components/ProductEditModal.vue'
 import MediaPicker from '@/components/admin/MediaPicker.vue'
 import { Dialog, DialogScrollContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog'
 import { buildAdminCategoryPath, createAdminCategoryMap, createAdminCategoryChildCountMap, flattenAdminCategories, isAdminProductCategorySelectable } from '@/utils/category'
-import { formatWholesaleTierScopeLabel, wholesaleTierScopeValue } from '@/utils/wholesalePricing'
+import { formatWholesaleTierScopeLabel, hasMappedPriceBelowCost, wholesaleTierScopeValue } from '@/utils/wholesalePricing'
 
 const { t, locale } = useI18n()
 const loading = ref(false)
@@ -821,6 +821,9 @@ watch(
             </TableCell>
             <TableCell class="px-6 py-4">
               <div class="font-mono text-foreground">{{ formatPrice(product.price_amount, siteCurrency) }}</div>
+              <div v-if="hasMappedPriceBelowCost(product)" class="mt-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+                {{ t('admin.products.belowCost') }}
+              </div>
               <div v-if="formatWholesaleSummary(product)" class="mt-1 text-xs text-emerald-600 dark:text-emerald-400">
                 {{ formatWholesaleSummary(product) }}
               </div>
